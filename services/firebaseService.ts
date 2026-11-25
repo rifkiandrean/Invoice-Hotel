@@ -187,26 +187,91 @@ export const deleteProfile = async (userId: string): Promise<boolean> => {
   }
 };
 
-// --- Storage Upload ---
+// --- Asset Upload (Client-side compressed Data URL stored reliably in Firestore) ---
+const readFileAsDataUrl = (file: File): Promise<string | null> =>
+  new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+
+const compressImageFile = (file: File, maxDim: number, forceJpeg = false): Promise<string | null> =>
+  new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+
+    img.onload = () => {
+      try {
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const ratio = Math.min(maxDim / width, maxDim / height);
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          readFileAsDataUrl(file).then(resolve);
+          return;
+        }
+
+        if (forceJpeg) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, width, height);
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        URL.revokeObjectURL(objectUrl);
+
+        // Gunakan PNG untuk menjaga transparansi logo/tanda tangan/cap, atau JPEG jika ukuran terlalu besar
+        let dataUrl = forceJpeg
+          ? canvas.toDataURL('image/jpeg', 0.84)
+          : canvas.toDataURL('image/png');
+
+        // Jika masih melebihi ~220KB (agar aman di batas 1MB dokumen Firestore), perkecil / konversi
+        if (dataUrl.length > 220000) {
+          if (!forceJpeg) {
+            const smallerCanvas = document.createElement('canvas');
+            const scale = Math.min(1, 300 / Math.max(width, height));
+            smallerCanvas.width = Math.max(1, Math.round(width * scale));
+            smallerCanvas.height = Math.max(1, Math.round(height * scale));
+            const sCtx = smallerCanvas.getContext('2d');
+            if (sCtx) {
+              sCtx.drawImage(canvas, 0, 0, smallerCanvas.width, smallerCanvas.height);
+              const smallerPng = smallerCanvas.toDataURL('image/png');
+              dataUrl = smallerPng.length <= 220000 ? smallerPng : smallerCanvas.toDataURL('image/jpeg', 0.82);
+            }
+          } else {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+          }
+        }
+
+        resolve(dataUrl);
+      } catch (err) {
+        console.warn('Canvas compress error, falling back to FileReader:', err);
+        URL.revokeObjectURL(objectUrl);
+        readFileAsDataUrl(file).then(resolve);
+      }
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      readFileAsDataUrl(file).then(resolve);
+    };
+
+    img.src = objectUrl;
+  });
+
 export const uploadAsset = async (file: File, _settings: HotelSettings, folder: string): Promise<string | null> => {
-  const fileExt = file.name.split('.').pop();
-  const fileName = `${folder}/${Math.random().toString(36).substring(2)}_${Date.now()}.${fileExt}`;
-  
-  try {
-    const fileRef = ref(storage, `hotel-assets/${fileName}`);
-    const uploadResult = await uploadBytes(fileRef, file);
-    const downloadUrl = await getDownloadURL(uploadResult.ref);
-    return downloadUrl;
-  } catch (err) {
-    console.warn('Firebase Storage upload notice (falling back to Base64 data URL):', err);
-    // Reliable fallback: Data URL if storage bucket is not configured with public rules
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result as string);
-      reader.onerror = () => resolve(null);
-      reader.readAsDataURL(file);
-    });
+  if (!file.type.startsWith('image/')) {
+    throw new Error('File harus berupa gambar (PNG, JPG, WEBP, dll).');
   }
+  const maxDim = folder === 'signature' ? 520 : 420;
+  return await compressImageFile(file, maxDim, false);
 };
 
 // --- Settings Functions ---

@@ -17,7 +17,7 @@ import { SubscriptionBillingModal, InvoiceStatsSummary } from './SubscriptionBil
 
 interface Props {
   settings: HotelSettings;
-  onSave: (settings: HotelSettings) => void;
+  onSave: (settings: HotelSettings, silent?: boolean) => Promise<void> | void;
   currentUserRole?: UserRole;
   onCurrentUserProfileUpdated?: (profile: UserProfile) => void;
 }
@@ -35,6 +35,8 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
   const [activeTab, setActiveTab] = useState<'profile' | 'accounts' | 'backup'>('profile');
   const [formData, setFormData] = React.useState<HotelSettings>(settings);
   const [isUploading, setIsUploading] = useState<string | null>(null);
+  const [assetStatus, setAssetStatus] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [brokenAssets, setBrokenAssets] = useState<{ logo?: boolean; signature?: boolean; stamp?: boolean }>({});
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
@@ -63,6 +65,7 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
   // Sync local form state when settings prop changes (e.g., after cloud sync)
   useEffect(() => {
     setFormData(settings);
+    setBrokenAssets({});
   }, [settings]);
 
   const loadInvoiceStats = async () => {
@@ -259,23 +262,57 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, field: 'signature' | 'stamp' | 'logo') => {
-    const file = e.target.files?.[0];
-    if (file) {
-      setIsUploading(field);
-      try {
-        const publicUrl = await uploadAsset(file, formData, field);
-        if (publicUrl) {
-          const updatedData = { ...formData, [field]: publicUrl };
-          if (field === 'logo') updatedData.stamp = publicUrl;
-          setFormData(updatedData);
-        }
-      } catch (error) {
-        console.error("Upload error:", error);
-        alert("Gagal mengunggah gambar. Pastikan bucket 'hotel-assets' tersedia.");
-      } finally {
-        setIsUploading(null);
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    if (!file) return;
+
+    setIsUploading(field);
+    setAssetStatus(null);
+    try {
+      const dataUrl = await uploadAsset(file, formData, field);
+      if (!dataUrl) {
+        throw new Error('Gagal memproses file gambar.');
       }
+
+      const updatedData: HotelSettings = { ...formData, [field]: dataUrl };
+      if (field === 'logo' && (!formData.stamp || formData.stamp === formData.logo || brokenAssets.stamp)) {
+        updatedData.stamp = dataUrl;
+      }
+
+      setFormData(updatedData);
+      setBrokenAssets(prev => ({
+        ...prev,
+        [field]: false,
+        ...(field === 'logo' && updatedData.stamp === dataUrl ? { stamp: false } : {})
+      }));
+
+      await onSave(updatedData, true);
+      const labelMap = { logo: 'Logo Hotel', signature: 'Tanda Tangan', stamp: 'Cap Hotel' };
+      setAssetStatus({
+        type: 'success',
+        text: `${labelMap[field]} berhasil diunggah dan disimpan ke Firebase.`
+      });
+    } catch (error: any) {
+      console.error('Upload error:', error);
+      const msg = error?.message || 'Gagal mengunggah gambar. Pastikan file berupa gambar valid (PNG/JPG).';
+      setAssetStatus({ type: 'error', text: msg });
+      alert(msg);
+    } finally {
+      setIsUploading(null);
+      inputEl.value = '';
     }
+  };
+
+  const handleClearAsset = async (field: 'signature' | 'stamp' | 'logo') => {
+    const updatedData: HotelSettings = { ...formData, [field]: '' };
+    setFormData(updatedData);
+    setBrokenAssets(prev => ({ ...prev, [field]: false }));
+    await onSave(updatedData, true);
+    const labelMap = { logo: 'Logo Hotel', signature: 'Tanda Tangan', stamp: 'Cap Hotel' };
+    setAssetStatus({
+      type: 'success',
+      text: `${labelMap[field]} telah dihapus. Silakan unggah gambar baru.`
+    });
   };
 
   const canManageAccounts = currentUserRole === 'admin' || currentUserRole === 'super-admin';
@@ -894,22 +931,56 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
             </div>
 
             <div className="pt-8 border-t border-slate-100">
-              <h3 className="text-lg font-bold text-slate-800 mb-4 flex items-center gap-2">
-                <svg className="w-5 h-5 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" /></svg>
-                Media & Aset Digital
-              </h3>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+                <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+                  <svg className="w-5 h-5 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" /></svg>
+                  Media &amp; Aset Digital
+                </h3>
+                <span className="text-[11px] text-slate-400">Otomatis terkompresi &amp; tersimpan langsung ke Firebase</span>
+              </div>
+
+              {assetStatus && (
+                <div className={`mb-4 px-4 py-2.5 rounded-xl text-xs font-semibold border ${
+                  assetStatus.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                }`}>
+                  {assetStatus.text}
+                </div>
+              )}
               
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                  <div className="col-span-1">
-                    <label className="block text-xs font-bold text-slate-400 uppercase mb-2">Logo Hotel</label>
+                    <div className="flex items-center justify-between mb-2">
+                      <label className="block text-xs font-bold text-slate-400 uppercase">Logo Hotel</label>
+                      {formData.logo && (
+                        <button
+                          type="button"
+                          onClick={() => handleClearAsset('logo')}
+                          className="text-[10px] font-bold text-rose-500 hover:text-rose-700"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </div>
                     <div className="relative group">
-                      <div className="w-full h-32 border-2 border-dashed border-indigo-200 rounded-2xl flex items-center justify-center overflow-hidden bg-indigo-50/30 group-hover:border-indigo-400 transition-all">
+                      <div className="w-full h-32 border-2 border-dashed border-indigo-200 rounded-2xl flex flex-col items-center justify-center overflow-hidden bg-indigo-50/30 group-hover:border-indigo-400 transition-all p-2 text-center">
                         {isUploading === 'logo' ? (
                           <div className="animate-spin w-6 h-6 border-2 border-indigo-500 border-t-transparent rounded-full"></div>
-                        ) : formData.logo ? (
-                          <img src={formData.logo} className="w-full h-full object-contain" alt="Logo" />
+                        ) : formData.logo && formData.logo !== './logo.png' && formData.logo !== '/logo.png' && !brokenAssets.logo ? (
+                          <img
+                            src={formData.logo}
+                            onError={() => setBrokenAssets(prev => ({ ...prev, logo: true }))}
+                            className="w-full h-full object-contain"
+                            alt="Logo"
+                          />
                         ) : (
-                          <span className="text-[10px] text-indigo-400 font-bold uppercase">Unggah</span>
+                          <>
+                            <span className="text-[10px] text-indigo-500 font-bold uppercase">
+                              {brokenAssets.logo ? 'Logo lama rusak — Klik Unggah Baru' : 'Klik untuk Unggah Logo'}
+                            </span>
+                            <span className="text-[9px] text-slate-400 mt-1">PNG / JPG (maks. otomatis dikompresi)</span>
+                          </>
                         )}
                       </div>
                       <input type="file" accept="image/*" onChange={(e) => handleFileUpload(e, 'logo')} className="absolute inset-0 opacity-0 cursor-pointer" disabled={isUploading !== null} />
@@ -917,15 +988,36 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
                  </div>
                  
                  <div>
-                    <label className="block text-xs font-bold text-slate-400 uppercase mb-2">Tanda Tangan</label>
+                    <div className="flex items-center justify-between mb-2">
+                      <label className="block text-xs font-bold text-slate-400 uppercase">Tanda Tangan</label>
+                      {formData.signature && (
+                        <button
+                          type="button"
+                          onClick={() => handleClearAsset('signature')}
+                          className="text-[10px] font-bold text-rose-500 hover:text-rose-700"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </div>
                     <div className="relative group">
-                      <div className="w-full h-32 border-2 border-dashed border-slate-200 rounded-2xl flex items-center justify-center overflow-hidden bg-slate-50 group-hover:border-indigo-300 transition-all">
+                      <div className="w-full h-32 border-2 border-dashed border-slate-200 rounded-2xl flex flex-col items-center justify-center overflow-hidden bg-slate-50 group-hover:border-indigo-300 transition-all p-2 text-center">
                         {isUploading === 'signature' ? (
-                          <div className="animate-pulse text-indigo-500 font-bold text-xs">...</div>
-                        ) : formData.signature ? (
-                          <img src={formData.signature} className="w-full h-full object-contain" alt="Signature" />
+                          <div className="animate-spin w-6 h-6 border-2 border-indigo-500 border-t-transparent rounded-full"></div>
+                        ) : formData.signature && !brokenAssets.signature ? (
+                          <img
+                            src={formData.signature}
+                            onError={() => setBrokenAssets(prev => ({ ...prev, signature: true }))}
+                            className="w-full h-full object-contain"
+                            alt="Signature"
+                          />
                         ) : (
-                          <span className="text-[10px] text-slate-400 uppercase font-bold">Unggah</span>
+                          <>
+                            <span className="text-[10px] text-slate-500 uppercase font-bold">
+                              {brokenAssets.signature ? 'TTD lama rusak — Klik Unggah Baru' : 'Klik untuk Unggah TTD'}
+                            </span>
+                            <span className="text-[9px] text-slate-400 mt-1">PNG transparan disarankan</span>
+                          </>
                         )}
                       </div>
                       <input type="file" accept="image/*" onChange={(e) => handleFileUpload(e, 'signature')} className="absolute inset-0 opacity-0 cursor-pointer" disabled={isUploading !== null} />
@@ -933,13 +1025,39 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
                  </div>
 
                  <div>
-                    <label className="block text-xs font-bold text-slate-400 uppercase mb-2">Pratinjau Cap</label>
-                    <div className="w-full h-32 border border-slate-100 rounded-2xl flex items-center justify-center overflow-hidden bg-slate-50">
-                      {formData.stamp ? (
-                        <img src={formData.stamp} className="w-full h-full object-contain opacity-60 grayscale-[0.5] rotate-[-5deg]" alt="Stamp" />
-                      ) : (
-                        <span className="text-[10px] text-slate-300 italic">Otomatis dari Logo</span>
+                    <div className="flex items-center justify-between mb-2">
+                      <label className="block text-xs font-bold text-slate-400 uppercase">Cap / Stempel Hotel</label>
+                      {formData.stamp && (
+                        <button
+                          type="button"
+                          onClick={() => handleClearAsset('stamp')}
+                          className="text-[10px] font-bold text-rose-500 hover:text-rose-700"
+                        >
+                          Hapus
+                        </button>
                       )}
+                    </div>
+                    <div className="relative group">
+                      <div className="w-full h-32 border-2 border-dashed border-slate-200 rounded-2xl flex flex-col items-center justify-center overflow-hidden bg-slate-50 group-hover:border-indigo-300 transition-all p-2 text-center">
+                        {isUploading === 'stamp' ? (
+                          <div className="animate-spin w-6 h-6 border-2 border-indigo-500 border-t-transparent rounded-full"></div>
+                        ) : formData.stamp && formData.stamp !== './logo.png' && formData.stamp !== '/logo.png' && !brokenAssets.stamp ? (
+                          <img
+                            src={formData.stamp}
+                            onError={() => setBrokenAssets(prev => ({ ...prev, stamp: true }))}
+                            className="w-full h-full object-contain opacity-75 grayscale-[0.3] rotate-[-5deg]"
+                            alt="Stamp"
+                          />
+                        ) : (
+                          <>
+                            <span className="text-[10px] text-slate-400 uppercase font-bold">
+                              {brokenAssets.stamp ? 'Cap lama rusak — Klik Unggah Baru' : 'Unggah Cap / Otomatis dari Logo'}
+                            </span>
+                            <span className="text-[9px] text-slate-400 mt-1">Klik untuk unggah cap khusus</span>
+                          </>
+                        )}
+                      </div>
+                      <input type="file" accept="image/*" onChange={(e) => handleFileUpload(e, 'stamp')} className="absolute inset-0 opacity-0 cursor-pointer" disabled={isUploading !== null} />
                     </div>
                  </div>
               </div>

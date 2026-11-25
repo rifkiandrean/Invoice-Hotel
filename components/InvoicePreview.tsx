@@ -1,5 +1,5 @@
 
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { Invoice, HotelSettings, InvoiceItem } from '../types';
 
 interface Props {
@@ -7,8 +7,44 @@ interface Props {
   settings?: HotelSettings;
 }
 
+const isEmptyOrPlaceholderLogo = (url?: string) =>
+  !url || url.trim() === '' || url === './logo.png' || url === '/logo.png';
+
 export const InvoicePreview: React.FC<Props> = ({ invoice, settings }) => {
-  const hotel = invoice.hotelSnap || settings;
+  const baseHotel = invoice.hotelSnap || settings;
+
+  const preferredLogo =
+    (!isEmptyOrPlaceholderLogo(invoice.hotelSnap?.logo) ? invoice.hotelSnap?.logo : '') ||
+    (!isEmptyOrPlaceholderLogo(settings?.logo) ? settings?.logo : '') ||
+    '';
+  const preferredSignature = invoice.hotelSnap?.signature || settings?.signature || '';
+  const preferredStamp = invoice.hotelSnap?.stamp || settings?.stamp || '';
+
+  const [logoSrc, setLogoSrc] = useState<string>(preferredLogo);
+  const [signatureSrc, setSignatureSrc] = useState<string>(preferredSignature);
+  const [stampSrc, setStampSrc] = useState<string>(preferredStamp);
+
+  useEffect(() => {
+    setLogoSrc(preferredLogo);
+  }, [preferredLogo]);
+
+  useEffect(() => {
+    setSignatureSrc(preferredSignature);
+  }, [preferredSignature]);
+
+  useEffect(() => {
+    setStampSrc(preferredStamp);
+  }, [preferredStamp]);
+
+  const hotel = baseHotel
+    ? {
+        ...settings,
+        ...baseHotel,
+        logo: logoSrc,
+        signature: signatureSrc,
+        stamp: stampSrc,
+      }
+    : undefined;
   
   const subtotal = invoice.items.reduce((sum, item) => sum + (item.quantity * item.nights * item.unitPrice), 0);
   const totalCharge = subtotal - invoice.discount;
@@ -82,12 +118,21 @@ export const InvoicePreview: React.FC<Props> = ({ invoice, settings }) => {
             <img 
               src={hotel.logo} 
               alt="Hotel Logo" 
-              className="w-20 h-20 object-contain" 
+              className="w-20 h-20 object-contain"
+              onError={() => {
+                const fallbackSettingsLogo =
+                  settings?.logo && !isEmptyOrPlaceholderLogo(settings.logo) ? settings.logo : '';
+                if (fallbackSettingsLogo && logoSrc !== fallbackSettingsLogo) {
+                  setLogoSrc(fallbackSettingsLogo);
+                } else {
+                  setLogoSrc('');
+                }
+              }}
             />
           </div>
         )}
         
-        <div className="flex flex-col items-center text-center w-full pl-28 pr-12">
+        <div className={`flex flex-col items-center text-center w-full ${hotel.logo ? 'pl-28 pr-12' : 'px-6'}`}>
           <h1 className="text-[20pt] font-serif font-black tracking-tight text-slate-900 mb-1 uppercase leading-none whitespace-nowrap">
             {hotel.name}
           </h1>
@@ -277,10 +322,32 @@ export const InvoicePreview: React.FC<Props> = ({ invoice, settings }) => {
           
           <div className="absolute top-[35%] left-1/2 -translate-x-1/2 -translate-y-1/2 w-full h-20 pointer-events-none flex items-center justify-center overflow-visible hide-on-physical-print">
             {hotel.signature && (
-               <img src={hotel.signature} alt="Sign" className="absolute w-32 object-contain opacity-95 z-10 translate-y-2" />
+               <img
+                 src={hotel.signature}
+                 alt="Sign"
+                 className="absolute w-32 object-contain opacity-95 z-10 translate-y-2"
+                 onError={() => {
+                   if (settings?.signature && signatureSrc !== settings.signature) {
+                     setSignatureSrc(settings.signature);
+                   } else {
+                     setSignatureSrc('');
+                   }
+                 }}
+               />
             )}
             {hotel.stamp && (
-               <img src={hotel.stamp} alt="Stamp" className="absolute w-32 object-contain opacity-30 rotate-[-12deg] -translate-x-8 -translate-y-2 mix-blend-multiply" />
+               <img
+                 src={hotel.stamp}
+                 alt="Stamp"
+                 className="absolute w-32 object-contain opacity-30 rotate-[-12deg] -translate-x-8 -translate-y-2 mix-blend-multiply"
+                 onError={() => {
+                   if (settings?.stamp && stampSrc !== settings.stamp) {
+                     setStampSrc(settings.stamp);
+                   } else {
+                     setStampSrc('');
+                   }
+                 }}
+               />
             )}
           </div>
 

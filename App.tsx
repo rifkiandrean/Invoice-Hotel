@@ -294,15 +294,18 @@ const App: React.FC = () => {
     try {
       const cloudSettings = await fetchSettingsFromFirebase(category);
       if (cloudSettings) {
+        const cleanLogo = (url?: string) => (!url || url === './logo.png' || url === '/logo.png' ? '' : url);
         if (category === 'hotel') {
           setHotelSettings(prev => ({ 
             ...prev, 
-            ...cloudSettings
+            ...cloudSettings,
+            logo: cleanLogo(cloudSettings.logo) || cleanLogo(prev.logo)
           }));
         } else {
           setVillaSettings(prev => ({ 
             ...prev, 
-            ...cloudSettings
+            ...cloudSettings,
+            logo: cleanLogo(cloudSettings.logo) || cleanLogo(prev.logo)
           }));
         }
         setSyncStatus('success');
@@ -342,7 +345,7 @@ const App: React.FC = () => {
     }
   }, [viewMode, syncFromCloud, session, activeCategory]);
 
-  const handleSaveSettings = async (newSettings: HotelSettings) => {
+  const handleSaveSettings = async (newSettings: HotelSettings, silent = false) => {
     if (session) {
       setSyncStatus('syncing');
       const success = await saveSettingsToFirebase(activeCategory, newSettings);
@@ -350,10 +353,12 @@ const App: React.FC = () => {
         if (activeCategory === 'hotel') setHotelSettings(newSettings);
         else setVillaSettings(newSettings);
         setSyncStatus('success');
-        alert('Pengaturan berhasil disimpan ke Firebase!');
+        if (!silent) {
+          alert('Pengaturan berhasil disimpan ke Firebase!');
+        }
       } else {
         setSyncStatus('error');
-        alert('Gagal menyimpan ke Firebase. Periksa koneksi atau database.');
+        alert('Gagal menyimpan ke Firebase. Periksa koneksi atau ukuran gambar.');
         loadCloudSettings(activeCategory); 
       }
       setTimeout(() => setSyncStatus('idle'), 3000);
@@ -645,9 +650,9 @@ const App: React.FC = () => {
               onClick={() => { setViewMode('list'); setActiveCategory('hotel'); }}
             >
               <img
-                src="/assets/aistudio/IMG_20261113_124524_aaac2894.jpg"
+                src="/assets/vell-logo.png"
                 alt="VELL Logo"
-                className="h-5 sm:h-6 w-auto object-contain mix-blend-multiply shrink-0 transition-transform duration-200 group-hover:scale-105"
+                className="h-5 sm:h-6 w-auto object-contain shrink-0 transition-transform duration-200 group-hover:scale-105"
               />
               <div className="flex flex-col sm:flex-row sm:items-center sm:gap-2.5 min-w-0">
                 <h1 className="text-xs sm:text-base font-black text-slate-900 tracking-tight uppercase italic leading-tight whitespace-nowrap">
@@ -872,9 +877,9 @@ const App: React.FC = () => {
         <div className="px-5 h-16 border-b border-slate-100 flex items-center justify-between bg-slate-50/60 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <img
-              src="/assets/aistudio/IMG_20261113_124524_aaac2894.jpg"
+              src="/assets/vell-logo.png"
               alt="VELL Logo"
-              className="h-5 w-auto object-contain mix-blend-multiply shrink-0"
+              className="h-5 w-auto object-contain shrink-0"
             />
             <div className="flex flex-col min-w-0">
               <span className="text-sm font-black text-slate-900 uppercase italic tracking-tight leading-none">
