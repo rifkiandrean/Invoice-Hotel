@@ -196,7 +196,116 @@ const readFileAsDataUrl = (file: File): Promise<string | null> =>
     reader.readAsDataURL(file);
   });
 
-const compressImageFile = (file: File, maxDim: number, forceJpeg = false): Promise<string | null> =>
+const makeSignatureTransparent = (sourceCanvas: HTMLCanvasElement): HTMLCanvasElement => {
+  const ctx = sourceCanvas.getContext('2d');
+  if (!ctx) return sourceCanvas;
+
+  const { width, height } = sourceCanvas;
+  const imageData = ctx.getImageData(0, 0, width, height);
+  const data = imageData.data;
+  const totalPixels = width * height;
+
+  // 1. Cek apakah gambar sudah memiliki transparansi
+  let transparentCount = 0;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] < 245) transparentCount++;
+  }
+  const alreadyTransparent = transparentCount > totalPixels * 0.02;
+
+  if (!alreadyTransparent) {
+    // 2. Hitung estimasi kecerahan kertas dari piksel tepi gambar
+    const borderLums: number[] = [];
+    for (let x = 0; x < width; x++) {
+      const topIdx = x * 4;
+      const botIdx = ((height - 1) * width + x) * 4;
+      borderLums.push(0.299 * data[topIdx] + 0.587 * data[topIdx + 1] + 0.114 * data[topIdx + 2]);
+      borderLums.push(0.299 * data[botIdx] + 0.587 * data[botIdx + 1] + 0.114 * data[botIdx + 2]);
+    }
+    for (let y = 0; y < height; y++) {
+      const leftIdx = (y * width) * 4;
+      const rightIdx = (y * width + (width - 1)) * 4;
+      borderLums.push(0.299 * data[leftIdx] + 0.587 * data[leftIdx + 1] + 0.114 * data[leftIdx + 2]);
+      borderLums.push(0.299 * data[rightIdx] + 0.587 * data[rightIdx + 1] + 0.114 * data[rightIdx + 2]);
+    }
+    borderLums.sort((a, b) => a - b);
+    const samplePaperLum = borderLums[Math.floor(borderLums.length * 0.65)] ?? 240;
+    const paperLum = Math.max(155, Math.min(255, samplePaperLum));
+
+    const transparentCutoff = Math.max(130, paperLum - 22);
+    const opaqueCutoff = Math.max(60, transparentCutoff - 60);
+
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+
+      // Pertahankan tinta berwarna (misal pulpen biru) meskipun agak terang
+      const isColoredInk = chroma >= 40 && lum < paperLum - 15;
+      if (isColoredInk || lum <= opaqueCutoff) {
+        data[i + 3] = 255;
+      } else if (lum >= transparentCutoff && chroma < 40) {
+        data[i + 3] = 0;
+      } else {
+        const ratio = Math.max(0, Math.min(1, (transparentCutoff - lum) / (transparentCutoff - opaqueCutoff)));
+        const newAlpha = Math.round(ratio * 255);
+        data[i + 3] = newAlpha;
+        // Kurangi sisa warna kertas putih pada tepi anti-alias
+        if (newAlpha > 0 && newAlpha < 255) {
+          const factor = 0.72 + 0.28 * ratio;
+          data[i] = Math.round(r * factor);
+          data[i + 1] = Math.round(g * factor);
+          data[i + 2] = Math.round(b * factor);
+        }
+      }
+    }
+    ctx.putImageData(imageData, 0, 0);
+  }
+
+  // 3. Auto-crop area transparan berlebih agar tanda tangan rapi & proporsional
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const alpha = data[(y * width + x) * 4 + 3];
+      if (alpha > 15) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX >= minX && maxY >= minY) {
+    const pad = 6;
+    const cropX = Math.max(0, minX - pad);
+    const cropY = Math.max(0, minY - pad);
+    const cropW = Math.min(width - cropX, maxX - minX + 1 + pad * 2);
+    const cropH = Math.min(height - cropY, maxY - minY + 1 + pad * 2);
+
+    const croppedCanvas = document.createElement('canvas');
+    croppedCanvas.width = cropW;
+    croppedCanvas.height = cropH;
+    const croppedCtx = croppedCanvas.getContext('2d');
+    if (croppedCtx) {
+      croppedCtx.drawImage(sourceCanvas, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+      return croppedCanvas;
+    }
+  }
+
+  return sourceCanvas;
+};
+
+const compressImageFile = (
+  file: File,
+  maxDim: number,
+  options: { makeTransparent?: boolean } = {}
+): Promise<string | null> =>
   new Promise((resolve) => {
     const objectUrl = URL.createObjectURL(file);
     const img = new Image();
@@ -210,7 +319,7 @@ const compressImageFile = (file: File, maxDim: number, forceJpeg = false): Promi
           height = Math.max(1, Math.round(height * ratio));
         }
 
-        const canvas = document.createElement('canvas');
+        let canvas = document.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
@@ -220,33 +329,31 @@ const compressImageFile = (file: File, maxDim: number, forceJpeg = false): Promi
           return;
         }
 
-        if (forceJpeg) {
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, width, height);
-        }
         ctx.drawImage(img, 0, 0, width, height);
         URL.revokeObjectURL(objectUrl);
 
-        // Gunakan PNG untuk menjaga transparansi logo/tanda tangan/cap, atau JPEG jika ukuran terlalu besar
-        let dataUrl = forceJpeg
-          ? canvas.toDataURL('image/jpeg', 0.84)
-          : canvas.toDataURL('image/png');
+        if (options.makeTransparent) {
+          canvas = makeSignatureTransparent(canvas);
+        }
 
-        // Jika masih melebihi ~220KB (agar aman di batas 1MB dokumen Firestore), perkecil / konversi
+        // Gunakan PNG untuk menjaga transparansi logo/tanda tangan/cap
+        let dataUrl = canvas.toDataURL('image/png');
+
+        // Jika masih melebihi ~220KB (agar aman di batas 1MB dokumen Firestore), perkecil dimensi
         if (dataUrl.length > 220000) {
-          if (!forceJpeg) {
-            const smallerCanvas = document.createElement('canvas');
-            const scale = Math.min(1, 300 / Math.max(width, height));
-            smallerCanvas.width = Math.max(1, Math.round(width * scale));
-            smallerCanvas.height = Math.max(1, Math.round(height * scale));
-            const sCtx = smallerCanvas.getContext('2d');
-            if (sCtx) {
-              sCtx.drawImage(canvas, 0, 0, smallerCanvas.width, smallerCanvas.height);
-              const smallerPng = smallerCanvas.toDataURL('image/png');
-              dataUrl = smallerPng.length <= 220000 ? smallerPng : smallerCanvas.toDataURL('image/jpeg', 0.82);
-            }
-          } else {
-            dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+          const smallerCanvas = document.createElement('canvas');
+          const targetMax = options.makeTransparent ? 340 : 300;
+          const scale = Math.min(1, targetMax / Math.max(canvas.width, canvas.height));
+          smallerCanvas.width = Math.max(1, Math.round(canvas.width * scale));
+          smallerCanvas.height = Math.max(1, Math.round(canvas.height * scale));
+          const sCtx = smallerCanvas.getContext('2d');
+          if (sCtx) {
+            sCtx.drawImage(canvas, 0, 0, smallerCanvas.width, smallerCanvas.height);
+            const smallerPng = smallerCanvas.toDataURL('image/png');
+            // Untuk tanda tangan, selalu pertahankan format PNG agar tetap transparan
+            dataUrl = options.makeTransparent || smallerPng.length <= 220000
+              ? smallerPng
+              : smallerCanvas.toDataURL('image/jpeg', 0.82);
           }
         }
 
@@ -270,8 +377,9 @@ export const uploadAsset = async (file: File, _settings: HotelSettings, folder: 
   if (!file.type.startsWith('image/')) {
     throw new Error('File harus berupa gambar (PNG, JPG, WEBP, dll).');
   }
-  const maxDim = folder === 'signature' ? 520 : 420;
-  return await compressImageFile(file, maxDim, false);
+  const isSignature = folder === 'signature';
+  const maxDim = isSignature ? 520 : 420;
+  return await compressImageFile(file, maxDim, { makeTransparent: isSignature });
 };
 
 // --- Settings Functions ---

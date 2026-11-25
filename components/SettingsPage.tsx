@@ -287,7 +287,11 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
       }));
 
       await onSave(updatedData, true);
-      const labelMap = { logo: 'Logo Hotel', signature: 'Tanda Tangan', stamp: 'Cap Hotel' };
+      const labelMap = {
+        logo: 'Logo Hotel',
+        signature: 'Tanda Tangan (otomatis dibuat transparan)',
+        stamp: 'Cap Hotel'
+      };
       setAssetStatus({
         type: 'success',
         text: `${labelMap[field]} berhasil diunggah dan disimpan ke Firebase.`
@@ -1016,7 +1020,7 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
                             <span className="text-[10px] text-slate-500 uppercase font-bold">
                               {brokenAssets.signature ? 'TTD lama rusak — Klik Unggah Baru' : 'Klik untuk Unggah TTD'}
                             </span>
-                            <span className="text-[9px] text-slate-400 mt-1">PNG transparan disarankan</span>
+                            <span className="text-[9px] text-slate-400 mt-1">Otomatis dijadikan PNG transparan</span>
                           </>
                         )}
                       </div>
