@@ -100,12 +100,25 @@ CREATE TABLE IF NOT EXISTS public.invoices (
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS public.kamar (
+  id TEXT PRIMARY KEY,
+  category TEXT NOT NULL DEFAULT 'hotel',
+  room_number TEXT NOT NULL,
+  room_type TEXT,
+  default_rate NUMERIC DEFAULT 0,
+  status TEXT DEFAULT 'available',
+  data JSONB NOT NULL,
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_invoices_updated_at ON public.invoices (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_invoices_number ON public.invoices (invoice_number);
+CREATE INDEX IF NOT EXISTS idx_kamar_category_number ON public.kamar (category, room_number);
 
 ALTER TABLE public.akun ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.kamar ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Allow app access akun" ON public.akun;
 CREATE POLICY "Allow app access akun" ON public.akun FOR ALL USING (true) WITH CHECK (true);
@@ -115,6 +128,9 @@ CREATE POLICY "Allow app access settings" ON public.settings FOR ALL USING (true
 
 DROP POLICY IF EXISTS "Allow app access invoices" ON public.invoices;
 CREATE POLICY "Allow app access invoices" ON public.invoices FOR ALL USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Allow app access kamar" ON public.kamar;
+CREATE POLICY "Allow app access kamar" ON public.kamar FOR ALL USING (true) WITH CHECK (true);
 
 DO $$
 BEGIN
@@ -129,6 +145,10 @@ BEGIN
     END;
     BEGIN
       ALTER PUBLICATION supabase_realtime ADD TABLE public.invoices;
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+    BEGIN
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.kamar;
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
   END IF;
@@ -289,10 +309,15 @@ export const subscribeToSupabaseRealtime = (
         if (recordId === 'hotel_profile') dispatchTopic('hotel_settings', true);
         else if (recordId === 'villa_profile') dispatchTopic('villa_settings', true);
         else if (recordId === DASHBOARD_BANNERS_SETTINGS_ID) dispatchTopic('banners', true);
-        else if (recordId === ROOMS_INVENTORY_SETTINGS_ID) dispatchTopic('rooms', true);
+        else if (recordId === ROOMS_INVENTORY_SETTINGS_ID || recordId.startsWith('kamar_')) dispatchTopic('rooms', true);
         else if (recordId === RESERVATIONS_SETTINGS_ID) dispatchTopic('reservations', true);
         else if (recordId === USER_META_SETTINGS_ID) dispatchTopic('profiles', true);
       }
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'kamar' },
+      () => dispatchTopic('rooms', true)
     )
     .on(
       'postgres_changes',
@@ -1409,6 +1434,180 @@ const upsertSettingsRecordWithFallback = async (
   if (error) throw error;
 };
 
+const ROOM_SETTINGS_ROW_PREFIX = 'kamar_';
+
+const normalizeRoomUnit = (r: any, fallbackId?: string): RoomUnit => {
+  const src = r?.data && typeof r.data === 'object' ? r.data : r || {};
+  return {
+    id: String(r?.id && !String(r.id).startsWith(ROOM_SETTINGS_ROW_PREFIX) ? r.id : src.id || fallbackId || `room-${Date.now()}`),
+    category: (src.category || r?.category) === 'villa' ? 'villa' : 'hotel',
+    roomNumber: String(src.roomNumber ?? r?.room_number ?? ''),
+    roomType: String(src.roomType ?? r?.room_type ?? 'Standar'),
+    defaultRate: Number(src.defaultRate ?? r?.default_rate ?? 0) || 0,
+    status: (src.status || r?.status) === 'maintenance' ? 'maintenance' : 'available',
+    notes: src.notes ? String(src.notes) : ''
+  };
+};
+
+const sortRoomsList = (list: RoomUnit[]): RoomUnit[] =>
+  [...list].sort((a, b) => {
+    if (a.category !== b.category) return a.category.localeCompare(b.category);
+    return a.roomNumber.localeCompare(b.roomNumber, undefined, { numeric: true });
+  });
+
+const upsertRoomRowInSettings = async (room: RoomUnit, nowIso: string) => {
+  await upsertSettingsRecordWithFallback(
+    `${ROOM_SETTINGS_ROW_PREFIX}${room.id}`,
+    { ...room, updated_at: nowIso },
+    nowIso
+  );
+};
+
+const upsertRoomRowInKamarOrFallback = async (room: RoomUnit, nowIso: string): Promise<'kamar' | 'settings'> => {
+  let dbPayload: Record<string, any> = {
+    id: room.id,
+    category: room.category,
+    room_number: room.roomNumber,
+    room_type: room.roomType,
+    default_rate: room.defaultRate,
+    status: room.status,
+    data: room,
+    updated_at: nowIso
+  };
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const { error } = await supabase
+      .from('kamar')
+      .upsert(dbPayload, { onConflict: 'id' })
+      .select('id')
+      .maybeSingle();
+
+    if (!error) return 'kamar';
+
+    if (isMissingSchemaError(error)) {
+      await upsertRoomRowInSettings(room, nowIso);
+      return 'settings';
+    }
+
+    const msg = String(error.message || '');
+    const missingColMatch =
+      msg.match(/Could not find the '([^']+)' column/i) ||
+      msg.match(/column "([^"]+)" of relation/i);
+    if (missingColMatch && missingColMatch[1] && missingColMatch[1] in dbPayload && missingColMatch[1] !== 'id') {
+      delete dbPayload[missingColMatch[1]];
+      continue;
+    }
+
+    throw error;
+  }
+
+  return 'kamar';
+};
+
+export const upsertRoomToSupabaseWithStatus = async (
+  room: RoomUnit
+): Promise<SaveSettingsResult> => {
+  const normalized = normalizeRoomUnit(room, room.id);
+  const nowIso = new Date().toISOString();
+
+  const existingList =
+    memoryRooms?.data ||
+    readLocalCache<RoomUnit[]>(CACHE_KEYS.rooms) ||
+    [];
+  const idx = existingList.findIndex((r) => r.id === normalized.id);
+  const nextList = sortRoomsList(
+    idx >= 0
+      ? existingList.map((r) => (r.id === normalized.id ? normalized : r))
+      : [...existingList, normalized]
+  );
+  memoryRooms = { data: nextList, fetchedAt: Date.now() };
+  writeLocalCache(CACHE_KEYS.rooms, nextList);
+
+  try {
+    await upsertRoomRowInKamarOrFallback(normalized, nowIso);
+    markSupabaseSuccess();
+    broadcastRealtimeSync('rooms');
+    return { success: true, savedLocally: true };
+  } catch (err) {
+    handleSupabaseFailure('Upsert Room (Supabase) Error', err);
+    return {
+      success: false,
+      savedLocally: true,
+      missingTable: isMissingSchemaError(err),
+      error: formatSettingsSaveError(err)
+    };
+  }
+};
+
+export const deleteRoomFromSupabaseWithStatus = async (
+  roomId: string
+): Promise<SaveSettingsResult> => {
+  const existingList =
+    memoryRooms?.data ||
+    readLocalCache<RoomUnit[]>(CACHE_KEYS.rooms) ||
+    [];
+  const nextList = existingList.filter((r) => r.id !== roomId);
+  memoryRooms = { data: nextList, fetchedAt: Date.now() };
+  writeLocalCache(CACHE_KEYS.rooms, nextList);
+
+  try {
+    const { error } = await supabase.from('kamar').delete().eq('id', roomId);
+    if (error && !isMissingSchemaError(error)) {
+      throw error;
+    }
+    // Hapus juga baris cadangan di tabel `settings` bila ada
+    const { error: settingsDelErr } = await supabase
+      .from('settings')
+      .delete()
+      .eq('id', `${ROOM_SETTINGS_ROW_PREFIX}${roomId}`);
+    if (settingsDelErr && !isMissingSchemaError(settingsDelErr)) {
+      throw settingsDelErr;
+    }
+
+    markSupabaseSuccess();
+    broadcastRealtimeSync('rooms');
+    return { success: true, savedLocally: true };
+  } catch (err) {
+    handleSupabaseFailure('Delete Room (Supabase) Error', err);
+    return {
+      success: false,
+      savedLocally: true,
+      missingTable: isMissingSchemaError(err),
+      error: formatSettingsSaveError(err)
+    };
+  }
+};
+
+export const saveRoomsOneByOneToSupabaseWithStatus = async (
+  rooms: RoomUnit[],
+  onProgress?: (done: number, total: number) => void
+): Promise<SaveSettingsResult> => {
+  const safeRooms = sortRoomsList(
+    (Array.isArray(rooms) ? rooms : []).map((r, idx) => normalizeRoomUnit(r, `room-${idx + 1}`))
+  );
+  memoryRooms = { data: safeRooms, fetchedAt: Date.now() };
+  writeLocalCache(CACHE_KEYS.rooms, safeRooms);
+
+  const nowIso = new Date().toISOString();
+  try {
+    for (let i = 0; i < safeRooms.length; i++) {
+      await upsertRoomRowInKamarOrFallback(safeRooms[i], nowIso);
+      onProgress?.(i + 1, safeRooms.length);
+    }
+    markSupabaseSuccess();
+    broadcastRealtimeSync('rooms');
+    return { success: true, savedLocally: true };
+  } catch (err) {
+    handleSupabaseFailure('Save Rooms One-by-One (Supabase) Error', err);
+    return {
+      success: false,
+      savedLocally: true,
+      missingTable: isMissingSchemaError(err),
+      error: formatSettingsSaveError(err)
+    };
+  }
+};
+
 export const fetchRoomsFromSupabase = async (forceRefresh = false): Promise<RoomUnit[] | null> => {
   if (!forceRefresh && memoryRooms && Date.now() - memoryRooms.fetchedAt < READ_TTL_MS) {
     return Array.isArray(memoryRooms.data) ? memoryRooms.data : null;
@@ -1424,29 +1623,77 @@ export const fetchRoomsFromSupabase = async (forceRefresh = false): Promise<Room
   }
 
   try {
-    const { data, error } = await supabase
+    // 1. Prioritas: baca baris kamar satu per satu dari tabel `public.kamar`
+    const { data: kamarRows, error: kamarError } = await supabase
+      .from('kamar')
+      .select('id, category, room_number, room_type, default_rate, status, data')
+      .limit(500);
+
+    if (!kamarError && Array.isArray(kamarRows) && kamarRows.length > 0) {
+      markSupabaseSuccess();
+      const normalized = sortRoomsList(
+        kamarRows.map((row: any, idx: number) => normalizeRoomUnit(row, `room-${idx + 1}`))
+      );
+      memoryRooms = { data: normalized, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.rooms, normalized);
+      return normalized;
+    }
+
+    const kamarTableExists = !kamarError;
+    if (kamarError && !isMissingSchemaError(kamarError)) {
+      throw kamarError;
+    }
+
+    // 2. Fallback / Migrasi: baca baris per kamar (`kamar_<id>`) dari tabel `settings`
+    const { data: perRowSettings, error: perRowError } = await supabase
+      .from('settings')
+      .select('id, data')
+      .like('id', `${ROOM_SETTINGS_ROW_PREFIX}%`)
+      .limit(500);
+
+    if (perRowError) throw perRowError;
+    markSupabaseSuccess();
+
+    if (Array.isArray(perRowSettings) && perRowSettings.length > 0) {
+      const normalized = sortRoomsList(
+        perRowSettings.map((row: any, idx: number) =>
+          normalizeRoomUnit(row.data, String(row.id || '').replace(ROOM_SETTINGS_ROW_PREFIX, '') || `room-${idx + 1}`)
+        )
+      );
+      if (kamarTableExists) {
+        const nowIso = new Date().toISOString();
+        for (const rm of normalized) {
+          await upsertRoomRowInKamarOrFallback(rm, nowIso);
+        }
+      }
+      memoryRooms = { data: normalized, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.rooms, normalized);
+      return normalized;
+    }
+
+    // 3. Migrasi otomatis dari format lama (`hotel_rooms_inventory`) ke baris satu per satu
+    const { data: legacyData, error: legacyErr } = await supabase
       .from('settings')
       .select('data')
       .eq('id', ROOMS_INVENTORY_SETTINGS_ID)
       .maybeSingle();
 
-    if (error) throw error;
-
-    markSupabaseSuccess();
-    const rawRooms = Array.isArray(data?.data) ? data?.data : (data?.data as any)?.rooms;
-    if (Array.isArray(rawRooms) && rawRooms.length > 0) {
-      const normalized: RoomUnit[] = rawRooms.map((r: any, idx: number) => ({
-        id: String(r.id || `room-${idx + 1}`),
-        category: r.category === 'villa' ? 'villa' : 'hotel',
-        roomNumber: String(r.roomNumber || ''),
-        roomType: String(r.roomType || 'Standar'),
-        defaultRate: Number(r.defaultRate) || 0,
-        status: r.status === 'maintenance' ? 'maintenance' : 'available',
-        notes: r.notes ? String(r.notes) : ''
-      }));
-      memoryRooms = { data: normalized, fetchedAt: Date.now() };
-      writeLocalCache(CACHE_KEYS.rooms, normalized);
-      return normalized;
+    if (!legacyErr && legacyData?.data) {
+      const rawRooms = Array.isArray(legacyData.data)
+        ? legacyData.data
+        : (legacyData.data as any)?.rooms;
+      if (Array.isArray(rawRooms) && rawRooms.length > 0) {
+        const normalized = sortRoomsList(
+          rawRooms.map((r: any, idx: number) => normalizeRoomUnit(r, `room-${idx + 1}`))
+        );
+        const nowIso = new Date().toISOString();
+        for (const rm of normalized) {
+          await upsertRoomRowInKamarOrFallback(rm, nowIso);
+        }
+        memoryRooms = { data: normalized, fetchedAt: Date.now() };
+        writeLocalCache(CACHE_KEYS.rooms, normalized);
+        return normalized;
+      }
     }
 
     return localCached;
@@ -1458,31 +1705,7 @@ export const fetchRoomsFromSupabase = async (forceRefresh = false): Promise<Room
 
 export const saveRoomsToSupabaseWithStatus = async (
   rooms: RoomUnit[]
-): Promise<SaveSettingsResult> => {
-  const nowIso = new Date().toISOString();
-  const safeRooms = Array.isArray(rooms) ? rooms : [];
-  memoryRooms = { data: safeRooms, fetchedAt: Date.now() };
-  writeLocalCache(CACHE_KEYS.rooms, safeRooms);
-
-  try {
-    await upsertSettingsRecordWithFallback(
-      ROOMS_INVENTORY_SETTINGS_ID,
-      { rooms: safeRooms, updated_at: nowIso },
-      nowIso
-    );
-    markSupabaseSuccess();
-    broadcastRealtimeSync('rooms');
-    return { success: true, savedLocally: true };
-  } catch (err) {
-    handleSupabaseFailure('Save Rooms (Supabase) Error', err);
-    return {
-      success: false,
-      savedLocally: true,
-      missingTable: isMissingSchemaError(err),
-      error: formatSettingsSaveError(err)
-    };
-  }
-};
+): Promise<SaveSettingsResult> => saveRoomsOneByOneToSupabaseWithStatus(rooms);
 
 export const fetchReservationsFromSupabase = async (
   forceRefresh = false

@@ -14,7 +14,13 @@ interface Props {
   rooms: RoomUnit[];
   reservations: RoomReservation[];
   invoices: Invoice[];
-  onSaveRooms: (rooms: RoomUnit[]) => Promise<SaveSettingsResult>;
+  onSaveRooms?: (rooms: RoomUnit[]) => Promise<SaveSettingsResult>;
+  onUpsertRoom: (room: RoomUnit) => Promise<SaveSettingsResult>;
+  onDeleteRoom: (roomId: string) => Promise<SaveSettingsResult>;
+  onSaveRoomsOneByOne: (
+    rooms: RoomUnit[],
+    onProgress?: (done: number, total: number) => void
+  ) => Promise<SaveSettingsResult>;
   onSaveReservations: (reservations: RoomReservation[]) => Promise<SaveSettingsResult>;
   onCreateInvoiceFromReservation: (reservation: RoomReservation) => void;
   onOpenInvoice: (invoice: Invoice) => void;
@@ -127,7 +133,9 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
   rooms,
   reservations,
   invoices,
-  onSaveRooms,
+  onUpsertRoom,
+  onDeleteRoom,
+  onSaveRoomsOneByOne,
   onSaveReservations,
   onCreateInvoiceFromReservation,
   onOpenInvoice,
@@ -178,6 +186,7 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
     notes: '',
   });
   const [isSavingRoom, setIsSavingRoom] = useState(false);
+  const [bulkRoomSyncProgress, setBulkRoomSyncProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Days in selected month
   const daysInMonth = useMemo(() => {
@@ -559,17 +568,13 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
         id: editingRoomId || roomForm.id || `room_${Date.now()}`,
         roomNumber: cleanedNum,
       };
-      const exists = rooms.some((r) => r.id === payload.id);
-      const nextRooms = exists
-        ? rooms.map((r) => (r.id === payload.id ? payload : r))
-        : [...rooms, payload];
 
-      const res = await onSaveRooms(nextRooms);
+      const res = await onUpsertRoom(payload);
       openAddRoomForm();
       setSyncNotice({
         type: res.success ? 'success' : 'error',
         text: res.success
-          ? `Data kamar ${payload.roomNumber} berhasil disimpan ke Supabase.`
+          ? `Kamar ${payload.roomNumber} berhasil disimpan ke Supabase.`
           : res.error || 'Data kamar disimpan lokal sementara.',
       });
     } finally {
@@ -580,15 +585,13 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
   const handleToggleRoomMaintenance = async (room: RoomUnit) => {
     const nextStatus: RoomAvailabilityStatus =
       room.status === 'maintenance' ? 'available' : 'maintenance';
-    const nextRooms = rooms.some((r) => r.id === room.id)
-      ? rooms.map((r) => (r.id === room.id ? { ...r, status: nextStatus } : r))
-      : [...rooms, { ...room, status: nextStatus }];
+    const updatedRoom: RoomUnit = { ...room, status: nextStatus };
 
-    const res = await onSaveRooms(nextRooms);
+    const res = await onUpsertRoom(updatedRoom);
     setSyncNotice({
       type: res.success ? 'success' : 'error',
       text: res.success
-        ? `Status kamar ${room.roomNumber} diubah menjadi ${
+        ? `Status kamar ${room.roomNumber} disimpan ke Supabase: ${
             nextStatus === 'maintenance' ? 'Maintenance / Tutup' : 'Tersedia'
           }.`
         : res.error || 'Status kamar disimpan lokal sementara.',
@@ -597,8 +600,7 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
 
   const handleDeleteRoom = async (roomId: string, roomNumber: string) => {
     if (!confirm(`Hapus kamar "${roomNumber}" dari daftar ketersediaan?`)) return;
-    const nextRooms = rooms.filter((r) => r.id !== roomId);
-    const res = await onSaveRooms(nextRooms);
+    const res = await onDeleteRoom(roomId);
     if (editingRoomId === roomId) openAddRoomForm();
     setSyncNotice({
       type: res.success ? 'success' : 'error',
@@ -606,6 +608,27 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
         ? `Kamar ${roomNumber} berhasil dihapus dari Supabase.`
         : res.error || 'Gagal menghapus kamar dari Supabase.',
     });
+  };
+
+  const handleSyncAllRoomsOneByOne = async () => {
+    const roomsToSync = effectiveRooms.map((r) => ({ ...r }));
+    if (roomsToSync.length === 0) return;
+    setIsSavingRoom(true);
+    setBulkRoomSyncProgress({ done: 0, total: roomsToSync.length });
+    try {
+      const res = await onSaveRoomsOneByOne(roomsToSync, (done, total) => {
+        setBulkRoomSyncProgress({ done, total });
+      });
+      setSyncNotice({
+        type: res.success ? 'success' : 'error',
+        text: res.success
+          ? `${roomsToSync.length} kamar berhasil disimpan satu per satu ke Supabase.`
+          : res.error || 'Sebagian kamar disimpan sementara di browser lokal.',
+      });
+    } finally {
+      setIsSavingRoom(false);
+      setBulkRoomSyncProgress(null);
+    }
   };
 
   // Monthly 7-column Grid Cells
@@ -1569,22 +1592,35 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
       {isRoomManagerOpen && (
         <div className="fixed inset-0 z-[105] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in overflow-y-auto">
           <div className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl overflow-hidden border border-slate-200 max-h-[92vh] flex flex-col">
-            <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
+            <div className="px-6 py-4 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3 shrink-0">
               <div>
                 <h3 className="text-base font-black uppercase tracking-wide">
                   Atur Ketersediaan &amp; Daftar Kamar ({rooms.length} Kamar Terdaftar)
                 </h3>
                 <p className="text-[11px] text-slate-300 mt-0.5">
-                  Tambah, ubah tarif, atau tandai kamar sedang Maintenance agar tidak dapat dipesan
+                  Setiap kamar disimpan satu per satu ke Supabase (ubah tarif, status Maintenance, atau tambah kamar)
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setIsRoomManagerOpen(false)}
-                className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white"
-              >
-                ✕
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSyncAllRoomsOneByOne}
+                  disabled={isSavingRoom}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-800 text-white text-[11px] font-bold transition-all"
+                  title="Simpan semua kamar terdaftar satu per satu ke tabel Supabase"
+                >
+                  {bulkRoomSyncProgress
+                    ? `Menyimpan ${bulkRoomSyncProgress.done}/${bulkRoomSyncProgress.total}...`
+                    : `Simpan Satu per Satu (${effectiveRooms.length})`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsRoomManagerOpen(false)}
+                  className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white"
+                >
+                  ✕
+                </button>
+              </div>
             </div>
 
             <div className="p-6 space-y-6 overflow-y-auto flex-1">

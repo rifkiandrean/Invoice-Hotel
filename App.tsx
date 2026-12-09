@@ -33,6 +33,9 @@ import {
   fetchDashboardBannersFromSupabase,
   saveDashboardBannersToSupabaseWithStatus,
   fetchRoomsFromSupabase,
+  upsertRoomToSupabaseWithStatus,
+  deleteRoomFromSupabaseWithStatus,
+  saveRoomsOneByOneToSupabaseWithStatus,
   saveRoomsToSupabaseWithStatus,
   fetchReservationsFromSupabase,
   saveReservationsToSupabaseWithStatus,
@@ -83,6 +86,7 @@ const App: React.FC = () => {
   const [pendingReservationInvoiceLink, setPendingReservationInvoiceLink] = useState<{ reservationId: string; invoiceId: string } | null>(null);
   const lastAutoSavedInvoiceRef = useRef<string>('');
   const lastVisibilitySyncRef = useRef<number>(0);
+  const hasAutoSeededRoomsRef = useRef<boolean>(false);
   const [unpaidAccounts, setUnpaidAccounts] = useState<UserProfile[]>([]);
   const [billingNoticeProfile, setBillingNoticeProfile] = useState<UserProfile | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'profile' | 'banners' | 'accounts' | 'backup' | undefined>(undefined);
@@ -370,6 +374,11 @@ const App: React.FC = () => {
       const cloudRooms = await fetchRoomsFromSupabase(forceRefresh);
       if (Array.isArray(cloudRooms) && cloudRooms.length > 0) {
         setRooms(cloudRooms);
+        hasAutoSeededRoomsRef.current = true;
+      } else if (!hasAutoSeededRoomsRef.current) {
+        hasAutoSeededRoomsRef.current = true;
+        // Simpan daftar kamar awal satu per satu ke Supabase bila tabel kamar masih kosong
+        await saveRoomsOneByOneToSupabaseWithStatus(DEFAULT_ROOMS);
       }
     } catch (error) {
       console.error('Failed to load rooms:', error);
@@ -659,6 +668,76 @@ const App: React.FC = () => {
     setRooms(nextRooms);
 
     const res = await saveRoomsToSupabaseWithStatus(nextRooms);
+    if (res.success) {
+      setDbNotice(null);
+      setSyncStatus('success');
+    } else {
+      setSyncStatus('error');
+      if (res.error) setDbNotice(res.error);
+    }
+    setTimeout(() => setSyncStatus('idle'), 3000);
+    return res;
+  };
+
+  const handleUpsertRoom = async (room: RoomUnit): Promise<SaveSettingsResult> => {
+    if (!session) {
+      return { success: false, savedLocally: false, error: 'Sesi login tidak ditemukan. Silakan login kembali.' };
+    }
+
+    setSyncStatus('syncing');
+    setRooms((prev) => {
+      const exists = prev.some((r) => r.id === room.id);
+      const next = exists ? prev.map((r) => (r.id === room.id ? room : r)) : [...prev, room];
+      return next.sort((a, b) => {
+        if (a.category !== b.category) return a.category.localeCompare(b.category);
+        return a.roomNumber.localeCompare(b.roomNumber, undefined, { numeric: true });
+      });
+    });
+
+    const res = await upsertRoomToSupabaseWithStatus(room);
+    if (res.success) {
+      setDbNotice(null);
+      setSyncStatus('success');
+    } else {
+      setSyncStatus('error');
+      if (res.error) setDbNotice(res.error);
+    }
+    setTimeout(() => setSyncStatus('idle'), 3000);
+    return res;
+  };
+
+  const handleDeleteRoom = async (roomId: string): Promise<SaveSettingsResult> => {
+    if (!session) {
+      return { success: false, savedLocally: false, error: 'Sesi login tidak ditemukan. Silakan login kembali.' };
+    }
+
+    setSyncStatus('syncing');
+    setRooms((prev) => prev.filter((r) => r.id !== roomId));
+
+    const res = await deleteRoomFromSupabaseWithStatus(roomId);
+    if (res.success) {
+      setDbNotice(null);
+      setSyncStatus('success');
+    } else {
+      setSyncStatus('error');
+      if (res.error) setDbNotice(res.error);
+    }
+    setTimeout(() => setSyncStatus('idle'), 3000);
+    return res;
+  };
+
+  const handleSaveRoomsOneByOne = async (
+    roomsList: RoomUnit[],
+    onProgress?: (done: number, total: number) => void
+  ): Promise<SaveSettingsResult> => {
+    if (!session) {
+      return { success: false, savedLocally: false, error: 'Sesi login tidak ditemukan. Silakan login kembali.' };
+    }
+
+    setSyncStatus('syncing');
+    setRooms(roomsList);
+
+    const res = await saveRoomsOneByOneToSupabaseWithStatus(roomsList, onProgress);
     if (res.success) {
       setDbNotice(null);
       setSyncStatus('success');
@@ -2103,6 +2182,9 @@ const App: React.FC = () => {
               reservations={reservations}
               invoices={invoices}
               onSaveRooms={handleSaveRooms}
+              onUpsertRoom={handleUpsertRoom}
+              onDeleteRoom={handleDeleteRoom}
+              onSaveRoomsOneByOne={handleSaveRoomsOneByOne}
               onSaveReservations={handleSaveReservations}
               onCreateInvoiceFromReservation={handleCreateInvoiceFromReservation}
               onOpenInvoice={(inv) => {
