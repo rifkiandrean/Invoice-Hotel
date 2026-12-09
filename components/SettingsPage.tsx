@@ -7,8 +7,10 @@ import {
   signUpNewUser, 
   upsertProfile,
   deleteProfile,
-  fetchInvoicesFromFirebase 
+  fetchInvoicesFromFirebase,
+  batchUpsertInvoicesToFirebase
 } from '../services/firebaseService';
+import { parseBackupFile, ParsedBackupResult } from '../services/backupRestoreService';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -17,10 +19,12 @@ import { SubscriptionBillingModal, InvoiceStatsSummary } from './SubscriptionBil
 
 interface Props {
   settings: HotelSettings;
+  allHotelSettings?: { hotel: HotelSettings; villa: HotelSettings };
   onSave: (settings: HotelSettings, silent?: boolean) => Promise<void> | void;
   currentUserRole?: UserRole;
   invoices?: Invoice[];
   onCurrentUserProfileUpdated?: (profile: UserProfile) => void;
+  onInvoicesRestored?: (restoredInvoices: Invoice[]) => void;
 }
 
 // Configuration for Special Accounts
@@ -32,7 +36,15 @@ const LOCKED_ACCOUNTS: Record<string, UserRole> = {
 
 const SESSION_HOUR_PRESETS = [1, 2, 4, 6, 8, 12, 24, 48, 72, 168];
 
-export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRole, invoices, onCurrentUserProfileUpdated }) => {
+export const SettingsPage: React.FC<Props> = ({
+  settings,
+  allHotelSettings,
+  onSave,
+  currentUserRole,
+  invoices,
+  onCurrentUserProfileUpdated,
+  onInvoicesRestored
+}) => {
   const [activeTab, setActiveTab] = useState<'profile' | 'accounts' | 'backup'>('profile');
   const [formData, setFormData] = React.useState<HotelSettings>(settings);
   const [isUploading, setIsUploading] = useState<string | null>(null);
@@ -41,6 +53,15 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+
+  // Backup Upload & Restore States
+  const [parsedBackup, setParsedBackup] = useState<ParsedBackupResult | null>(null);
+  const [isParsingBackup, setIsParsingBackup] = useState(false);
+  const [isImportingBackup, setIsImportingBackup] = useState(false);
+  const [importMode, setImportMode] = useState<'skip' | 'overwrite'>('skip');
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importSuccess, setImportSuccess] = useState<string | null>(null);
   
   // Account Management States
   const [profiles, setProfiles] = useState<UserProfile[]>([]);
@@ -347,6 +368,7 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
           'Perusahaan': inv.guest?.company || '-',
           'Email Tamu': inv.guest?.email || '-',
           'No. HP Tamu': inv.guest?.phone || '-',
+          'Alamat Tamu': inv.guest?.address || '-',
           'No. Kamar': inv.stay?.roomNumber || '-',
           'Tipe Kamar': inv.stay?.roomType || '-',
           'Tipe Tamu': inv.stay?.guestType || '-',
@@ -823,6 +845,178 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
     } finally {
       setIsExportingPdf(false);
       setExportStatus(null);
+    }
+  };
+
+  const handleExportToJson = async () => {
+    setExportStatus('Menyiapkan file backup JSON lengkap...');
+    try {
+      const allInvoices = invoices && invoices.length > 0 ? invoices : await fetchInvoicesFromFirebase();
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        app: 'VELL HOTEL - Blue Orchid Hotel',
+        totalInvoices: allInvoices.length,
+        invoices: allInvoices,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const dateStr = new Date().toISOString().split('T')[0];
+      const fileName = `Backup_Lengkap_HotelFlow_${dateStr}.json`;
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setExportStatus(null);
+    } catch (e: any) {
+      console.error('Export JSON error:', e);
+      alert('Gagal mengekspor file JSON: ' + (e?.message || 'Terjadi kesalahan'));
+      setExportStatus(null);
+    }
+  };
+
+  const existingInvoiceByNumber = React.useMemo(() => {
+    const map = new Map<string, Invoice>();
+    (invoices || []).forEach((inv) => {
+      const key = (inv.invoiceNumber || '').trim().toLowerCase();
+      if (key) map.set(key, inv);
+    });
+    return map;
+  }, [invoices]);
+
+  const restoreBreakdown = React.useMemo(() => {
+    if (!parsedBackup) return { total: 0, newCount: 0, duplicateCount: 0, effectiveCount: 0 };
+    let newCount = 0;
+    let duplicateCount = 0;
+    parsedBackup.invoices.forEach((inv) => {
+      const key = (inv.invoiceNumber || '').trim().toLowerCase();
+      if (existingInvoiceByNumber.has(key)) duplicateCount++;
+      else newCount++;
+    });
+    const effectiveCount = importMode === 'overwrite' ? parsedBackup.invoices.length : newCount;
+    return {
+      total: parsedBackup.invoices.length,
+      newCount,
+      duplicateCount,
+      effectiveCount,
+    };
+  }, [parsedBackup, existingInvoiceByNumber, importMode]);
+
+  const handleSelectBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    if (!file) return;
+
+    setIsParsingBackup(true);
+    setParsedBackup(null);
+    setImportError(null);
+    setImportSuccess(null);
+    setImportProgress(null);
+
+    try {
+      const parsed = await parseBackupFile(file);
+      setParsedBackup(parsed);
+    } catch (err: any) {
+      console.error('Parse backup file error:', err);
+      setImportError(err?.message || 'Gagal membaca file backup. Pastikan format file valid.');
+    } finally {
+      setIsParsingBackup(false);
+      inputEl.value = '';
+    }
+  };
+
+  const handleConfirmRestoreBackup = async () => {
+    if (!parsedBackup || isImportingBackup) return;
+    setImportError(null);
+    setImportSuccess(null);
+
+    // Gunakan state invoices yang sudah ada jika tersedia, atau ambil dari Firebase jika kosong
+    let currentList = invoices || [];
+    if (currentList.length === 0) {
+      try {
+        currentList = await fetchInvoicesFromFirebase();
+      } catch {
+        currentList = [];
+      }
+    }
+
+    const currentByNumber = new Map<string, Invoice>();
+    currentList.forEach((inv) => {
+      const key = (inv.invoiceNumber || '').trim().toLowerCase();
+      if (key) currentByNumber.set(key, inv);
+    });
+
+    const toSave: Invoice[] = [];
+    let skippedCount = 0;
+
+    parsedBackup.invoices.forEach((inv) => {
+      const key = (inv.invoiceNumber || '').trim().toLowerCase();
+      const existing = currentByNumber.get(key);
+
+      if (existing && importMode === 'skip') {
+        skippedCount++;
+        return;
+      }
+
+      const snap =
+        inv.hotelSnap ||
+        (inv.category === 'villa' ? allHotelSettings?.villa : allHotelSettings?.hotel) ||
+        settings;
+
+      toSave.push({
+        ...inv,
+        id: existing && importMode === 'overwrite' ? existing.id : inv.id,
+        hotelSnap: snap,
+      });
+    });
+
+    if (toSave.length === 0) {
+      setImportError(
+        `Semua ${parsedBackup.invoices.length} invoice dari file ini sudah ada di database. Ubah mode ke "Timpa / Perbarui Jika Sama" jika ingin memperbarui datanya.`
+      );
+      return;
+    }
+
+    setIsImportingBackup(true);
+    setImportProgress({ done: 0, total: toSave.length });
+
+    try {
+      const res = await batchUpsertInvoicesToFirebase(toSave, (done, total) => {
+        setImportProgress({ done, total });
+      });
+
+      if (res.successCount > 0) {
+        const savedSlice = toSave.slice(0, res.successCount);
+        onInvoicesRestored?.(savedSlice);
+        setInvoiceStats((prev) => ({
+          ...prev,
+          totalInvoices: prev.totalInvoices + res.successCount,
+        }));
+      }
+
+      if (res.quotaExceeded) {
+        setImportError(
+          `Berhasil mengisi ${res.successCount} dari ${toSave.length} invoice sebelum kuota harian Firestore tercapai. Sisanya dapat dilanjutkan setelah reset kuota atau upgrade database.`
+        );
+      } else if (res.failedCount > 0) {
+        setImportError(
+          `Sebagian data berhasil diunggah (${res.successCount} berhasil, ${res.failedCount} gagal). Periksa koneksi atau izin akun Anda.`
+        );
+      } else {
+        setImportSuccess(
+          `Berhasil mengisi ${res.successCount} invoice ke database dari "${parsedBackup.fileName}"${
+            skippedCount > 0 ? ` (${skippedCount} invoice duplikat dilewati)` : ''
+          }.`
+        );
+        setParsedBackup(null);
+      }
+    } catch (err: any) {
+      console.error('Restore backup error:', err);
+      setImportError(err?.message || 'Terjadi kesalahan saat mengunggah data backup ke database.');
+    } finally {
+      setIsImportingBackup(false);
     }
   };
 
@@ -1536,10 +1730,284 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
                   )}
                 </button>
 
+                <button
+                  type="button"
+                  onClick={handleExportToJson}
+                  disabled={isExporting || isExportingPdf}
+                  className="w-full sm:w-auto bg-slate-800 hover:bg-slate-900 text-white font-bold px-6 py-3.5 rounded-xl shadow-lg shadow-slate-200 transition-all active:scale-95 disabled:opacity-50 flex items-center justify-center gap-2 text-sm"
+                  title="Backup struktur data mentah lengkap dalam format JSON"
+                >
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                  </svg>
+                  Download JSON (.json)
+                </button>
+
                 <span className="text-[11px] text-slate-400 italic">
                   Data diambil secara real-time langsung dari database cloud.
                 </span>
               </div>
+            </div>
+
+            {/* BAGIAN UNGGAH / PULIHKAN DATABASE DARI EXCEL ATAU PDF */}
+            <div className="bg-indigo-50/70 border border-indigo-200 rounded-2xl p-6 space-y-5">
+              <div className="flex items-start gap-4">
+                <div className="p-3 bg-indigo-100 text-indigo-600 rounded-xl shrink-0">
+                  <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+                  </svg>
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-indigo-950">
+                    Pulihkan / Isi Database Otomatis dari File Backup (Excel / PDF / JSON)
+                  </h3>
+                  <p className="text-xs text-indigo-800/80 mt-1 leading-relaxed">
+                    Unggah file <strong>Backup Excel (.xlsx)</strong>, <strong>Backup PDF Full (.pdf)</strong>, atau <strong>JSON (.json)</strong> yang pernah Anda unduh sebelumnya untuk mengisi database saat ini (atau database Firebase baru) secara otomatis dan massal.
+                  </p>
+                </div>
+              </div>
+
+              {importSuccess && (
+                <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold flex items-start gap-2.5">
+                  <span className="text-emerald-600 font-black">✓</span>
+                  <span>{importSuccess}</span>
+                </div>
+              )}
+
+              {importError && (
+                <div className="p-4 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-semibold flex items-start gap-2.5">
+                  <span className="text-rose-600 font-black">!</span>
+                  <span>{importError}</span>
+                </div>
+              )}
+
+              <div className="bg-white border-2 border-dashed border-indigo-200 hover:border-indigo-400 rounded-2xl p-6 transition-all">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <p className="text-sm font-bold text-slate-800">
+                      {isParsingBackup
+                        ? 'Membaca dan mengekstrak data dari file backup...'
+                        : parsedBackup
+                          ? `File terpilih: ${parsedBackup.fileName}`
+                          : 'Pilih File Backup (.xlsx, .xls, .pdf, atau .json)'}
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Sistem akan menampilkan pratinjau isi file terlebih dahulu sebelum menuliskan data ke database.
+                    </p>
+                  </div>
+
+                  <label className={`relative inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl font-bold text-xs shadow-md transition-all cursor-pointer shrink-0 ${
+                    isParsingBackup || isImportingBackup
+                      ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                      : 'bg-indigo-600 hover:bg-indigo-700 text-white active:scale-95'
+                  }`}>
+                    {isParsingBackup ? (
+                      <>
+                        <div className="w-4 h-4 border-2 border-indigo-600 border-t-transparent animate-spin rounded-full"></div>
+                        <span>Memproses File...</span>
+                      </>
+                    ) : (
+                      <>
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                        </svg>
+                        <span>{parsedBackup ? 'Ganti File Backup' : 'Pilih File Backup'}</span>
+                      </>
+                    )}
+                    <input
+                      type="file"
+                      accept=".xlsx,.xls,.pdf,.json"
+                      onChange={handleSelectBackupFile}
+                      disabled={isParsingBackup || isImportingBackup}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {parsedBackup && (
+                <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4 shadow-sm">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                      <span className="text-[10px] font-bold uppercase text-slate-400 block">Sumber File</span>
+                      <span className="text-sm font-black text-slate-800 uppercase">{parsedBackup.sourceType}</span>
+                    </div>
+                    <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-3">
+                      <span className="text-[10px] font-bold uppercase text-indigo-500 block">Total Invoice</span>
+                      <span className="text-sm font-black text-indigo-900">{parsedBackup.invoices.length} Dokumen</span>
+                    </div>
+                    <div className="bg-amber-50 border border-amber-100 rounded-xl p-3">
+                      <span className="text-[10px] font-bold uppercase text-amber-600 block">Rincian Item</span>
+                      <span className="text-sm font-black text-amber-900">{parsedBackup.totalItems} Item</span>
+                    </div>
+                    <div className="bg-emerald-50 border border-emerald-100 rounded-xl p-3">
+                      <span className="text-[10px] font-bold uppercase text-emerald-600 block">Pembayaran</span>
+                      <span className="text-sm font-black text-emerald-900">{parsedBackup.totalPayments} Transaksi</span>
+                    </div>
+                  </div>
+
+                  {parsedBackup.warnings.length > 0 && (
+                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-800 space-y-1">
+                      {parsedBackup.warnings.map((w, i) => (
+                        <p key={i}>• {w}</p>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                    <div>
+                      <p className="text-xs font-bold text-slate-800">Penanganan Nomor Invoice yang Sama</p>
+                      <p className="text-[11px] text-slate-500">
+                        Ditemukan <strong>{restoreBreakdown.newCount}</strong> invoice baru dan <strong>{restoreBreakdown.duplicateCount}</strong> nomor invoice yang sudah ada di database saat ini.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setImportMode('skip')}
+                        disabled={isImportingBackup}
+                        className={`px-3 py-2 rounded-lg text-[11px] font-bold border transition-all ${
+                          importMode === 'skip'
+                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                            : 'bg-white text-slate-600 border-slate-200 hover:border-indigo-300'
+                        }`}
+                      >
+                        Lewati Duplikat
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImportMode('overwrite')}
+                        disabled={isImportingBackup}
+                        className={`px-3 py-2 rounded-lg text-[11px] font-bold border transition-all ${
+                          importMode === 'overwrite'
+                            ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
+                            : 'bg-white text-slate-600 border-slate-200 hover:border-amber-300'
+                        }`}
+                      >
+                        Timpa Jika Sama
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="max-h-64 overflow-auto">
+                      <table className="w-full text-left text-xs whitespace-nowrap">
+                        <thead className="bg-slate-50 border-b border-slate-200 sticky top-0">
+                          <tr>
+                            <th className="px-3 py-2 font-bold text-slate-500 text-[10px] uppercase">#</th>
+                            <th className="px-3 py-2 font-bold text-slate-500 text-[10px] uppercase">No. Invoice</th>
+                            <th className="px-3 py-2 font-bold text-slate-500 text-[10px] uppercase">Kategori</th>
+                            <th className="px-3 py-2 font-bold text-slate-500 text-[10px] uppercase">Tanggal</th>
+                            <th className="px-3 py-2 font-bold text-slate-500 text-[10px] uppercase">Nama Tamu</th>
+                            <th className="px-3 py-2 font-bold text-slate-500 text-[10px] uppercase text-center">Item</th>
+                            <th className="px-3 py-2 font-bold text-slate-500 text-[10px] uppercase text-right">Total</th>
+                            <th className="px-3 py-2 font-bold text-slate-500 text-[10px] uppercase text-center">Status DB</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {parsedBackup.invoices.slice(0, 50).map((inv, idx) => {
+                            const sub = (inv.items || []).reduce(
+                              (s, it) => s + (it.quantity || 0) * (it.nights || 0) * (it.unitPrice || 0),
+                              0
+                            );
+                            const tot = Math.max(0, sub - (inv.discount || 0));
+                            const isDup = existingInvoiceByNumber.has((inv.invoiceNumber || '').trim().toLowerCase());
+                            return (
+                              <tr key={`${inv.id}_${idx}`} className="hover:bg-slate-50/70">
+                                <td className="px-3 py-2 text-slate-400">{idx + 1}</td>
+                                <td className="px-3 py-2 font-bold text-slate-800">{inv.invoiceNumber}</td>
+                                <td className="px-3 py-2">
+                                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                    inv.category === 'villa'
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : 'bg-indigo-50 text-indigo-700'
+                                  }`}>
+                                    {inv.category}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-2 text-slate-600">{inv.date || '-'}</td>
+                                <td className="px-3 py-2 text-slate-700">{inv.guest?.name || '-'}</td>
+                                <td className="px-3 py-2 text-center font-semibold text-slate-700">
+                                  {inv.items?.length || 0}
+                                </td>
+                                <td className="px-3 py-2 text-right font-bold text-slate-800">
+                                  Rp {tot.toLocaleString('id-ID')}
+                                </td>
+                                <td className="px-3 py-2 text-center">
+                                  {isDup ? (
+                                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                      importMode === 'overwrite'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-slate-100 text-slate-500'
+                                    }`}>
+                                      {importMode === 'overwrite' ? 'Akan Ditimpa' : 'Dilewati'}
+                                    </span>
+                                  ) : (
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-700">
+                                      Data Baru
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    {parsedBackup.invoices.length > 50 && (
+                      <div className="px-3 py-2 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-500 text-center">
+                        Menampilkan 50 dari total {parsedBackup.invoices.length} invoice yang terbaca.
+                      </div>
+                    )}
+                  </div>
+
+                  {isImportingBackup && importProgress && (
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between text-xs font-bold text-indigo-700">
+                        <span>Mengunggah data ke database...</span>
+                        <span>{importProgress.done} / {importProgress.total}</span>
+                      </div>
+                      <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-indigo-600 transition-all duration-300"
+                          style={{
+                            width: `${Math.round((importProgress.done / Math.max(1, importProgress.total)) * 100)}%`
+                          }}
+                        ></div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row items-center justify-end gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setParsedBackup(null);
+                        setImportError(null);
+                      }}
+                      disabled={isImportingBackup}
+                      className="w-full sm:w-auto px-5 py-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmRestoreBackup}
+                      disabled={isImportingBackup || restoreBreakdown.effectiveCount === 0}
+                      className="w-full sm:w-auto px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-lg shadow-indigo-200 transition-all active:scale-95 disabled:opacity-50 flex items-center justify-center gap-2"
+                    >
+                      {isImportingBackup ? (
+                        <>
+                          <div className="w-4 h-4 border-2 border-white border-t-transparent animate-spin rounded-full"></div>
+                          <span>Mengisi Database...</span>
+                        </>
+                      ) : (
+                        <span>Mulai Isi Database ({restoreBreakdown.effectiveCount} Invoice)</span>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}

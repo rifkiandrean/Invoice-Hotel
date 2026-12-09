@@ -14,6 +14,7 @@ import {
   query, 
   orderBy,
   limit,
+  writeBatch,
   getDocFromServer
 } from 'firebase/firestore';
 import { 
@@ -692,6 +693,64 @@ export const upsertInvoiceToFirebase = async (invoice: Invoice): Promise<boolean
     }
     return false;
   }
+};
+
+export const batchUpsertInvoicesToFirebase = async (
+  invoicesToSave: Invoice[],
+  onProgress?: (done: number, total: number) => void
+): Promise<{ successCount: number; failedCount: number; quotaExceeded: boolean }> => {
+  const total = invoicesToSave.length;
+  if (total === 0) return { successCount: 0, failedCount: 0, quotaExceeded: false };
+
+  let successCount = 0;
+  let failedCount = 0;
+  let quotaExceeded = false;
+  const nowIso = new Date().toISOString();
+  const CHUNK_SIZE = 400;
+
+  for (let i = 0; i < total; i += CHUNK_SIZE) {
+    const chunk = invoicesToSave.slice(i, i + CHUNK_SIZE);
+    try {
+      const batch = writeBatch(db);
+      chunk.forEach((inv) => {
+        const invoiceRef = doc(db, 'invoices', inv.id);
+        batch.set(
+          invoiceRef,
+          {
+            ...inv,
+            updated_at: nowIso,
+          },
+          { merge: true }
+        );
+      });
+      await batch.commit();
+      successCount += chunk.length;
+      onProgress?.(Math.min(total, successCount), total);
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        notifyQuotaExceeded(err);
+        quotaExceeded = true;
+      } else {
+        console.error('Batch Upsert Invoices Error:', err);
+      }
+      failedCount += chunk.length;
+      break;
+    }
+  }
+
+  if (successCount > 0) {
+    const existingList = memoryInvoices?.data || readLocalCache<Invoice[]>(CACHE_KEYS.invoices) || [];
+    const mergedMap = new Map<string, Invoice>();
+    existingList.forEach((inv) => mergedMap.set(inv.id, inv));
+    invoicesToSave.slice(0, successCount).forEach((inv) => mergedMap.set(inv.id, inv));
+    const mergedList = Array.from(mergedMap.values()).sort((a, b) =>
+      (b.date || '').localeCompare(a.date || '')
+    );
+    memoryInvoices = { data: mergedList, fetchedAt: Date.now() };
+    writeLocalCache(CACHE_KEYS.invoices, mergedList);
+  }
+
+  return { successCount, failedCount, quotaExceeded };
 };
 
 export const deleteInvoiceFromFirebase = async (invoiceId: string): Promise<boolean> => {

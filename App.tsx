@@ -1360,9 +1360,20 @@ const App: React.FC = () => {
             </div>
             <SettingsPage 
               settings={activeSettings} 
+              allHotelSettings={{ hotel: hotelSettings, villa: villaSettings }}
               onSave={handleSaveSettings} 
               currentUserRole={userProfile?.role}
               invoices={invoices}
+              onInvoicesRestored={(restoredInvoices) => {
+                setInvoices((prev) => {
+                  const merged = new Map<string, Invoice>();
+                  prev.forEach((inv) => merged.set(inv.id, inv));
+                  restoredInvoices.forEach((inv) => merged.set(inv.id, inv));
+                  return Array.from(merged.values()).sort((a, b) =>
+                    (b.date || '').localeCompare(a.date || '')
+                  );
+                });
+              }}
               onCurrentUserProfileUpdated={(updated) => {
                 if (
                   updated.id === userProfile?.id ||
