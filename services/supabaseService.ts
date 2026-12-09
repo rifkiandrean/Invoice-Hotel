@@ -130,29 +130,7 @@ DROP POLICY IF EXISTS "Allow app access invoices" ON public.invoices;
 CREATE POLICY "Allow app access invoices" ON public.invoices FOR ALL USING (true) WITH CHECK (true);
 
 DROP POLICY IF EXISTS "Allow app access kamar" ON public.kamar;
-CREATE POLICY "Allow app access kamar" ON public.kamar FOR ALL USING (true) WITH CHECK (true);
-
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
-    BEGIN
-      ALTER PUBLICATION supabase_realtime ADD TABLE public.akun;
-    EXCEPTION WHEN duplicate_object THEN NULL;
-    END;
-    BEGIN
-      ALTER PUBLICATION supabase_realtime ADD TABLE public.settings;
-    EXCEPTION WHEN duplicate_object THEN NULL;
-    END;
-    BEGIN
-      ALTER PUBLICATION supabase_realtime ADD TABLE public.invoices;
-    EXCEPTION WHEN duplicate_object THEN NULL;
-    END;
-    BEGIN
-      ALTER PUBLICATION supabase_realtime ADD TABLE public.kamar;
-    EXCEPTION WHEN duplicate_object THEN NULL;
-    END;
-  END IF;
-END $$;`;
+CREATE POLICY "Allow app access kamar" ON public.kamar FOR ALL USING (true) WITH CHECK (true);`;
 
 let memoryInvoices: { data: Invoice[]; fetchedAt: number } | null = null;
 let memoryProfiles: { data: UserProfile[]; fetchedAt: number } | null = null;
