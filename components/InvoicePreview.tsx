@@ -40,6 +40,7 @@ export const InvoicePreview: React.FC<Props> = ({ invoice, settings }) => {
     ? {
         ...settings,
         ...baseHotel,
+        bankInfo: settings?.bankInfo !== undefined ? settings.bankInfo : baseHotel.bankInfo,
         logo: logoSrc,
         signature: signatureSrc,
         stamp: stampSrc,

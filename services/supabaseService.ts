@@ -142,6 +142,11 @@ const isNetworkFetchError = (err: unknown): boolean => {
 const isWithinNetworkCooldown = (): boolean =>
   lastNetworkFailureAt > 0 && Date.now() - lastNetworkFailureAt < NETWORK_COOLDOWN_MS;
 
+const markSupabaseSuccess = () => {
+  lastNetworkFailureAt = 0;
+  networkNoticeSent = false;
+};
+
 export const resetSupabaseCooldown = () => {
   lastNetworkFailureAt = 0;
   networkNoticeSent = false;
@@ -263,14 +268,19 @@ const fetchUserMetaMap = async (): Promise<UserMetaMap> => {
       .maybeSingle();
 
     if (error) {
-      if (isNetworkFetchError(error)) handleSupabaseFailure('Fetch User Meta', error);
+      if (isNetworkFetchError(error) || isMissingSchemaError(error)) {
+        handleSupabaseFailure('Fetch User Meta', error);
+      }
       return localMeta;
     }
+    markSupabaseSuccess();
     const map = (data?.data as UserMetaMap) || localMeta;
     writeLocalCache(CACHE_KEYS.userMeta, map);
     return map;
   } catch (err) {
-    if (isNetworkFetchError(err)) handleSupabaseFailure('Fetch User Meta', err);
+    if (isNetworkFetchError(err) || isMissingSchemaError(err)) {
+      handleSupabaseFailure('Fetch User Meta', err);
+    }
     return localMeta;
   }
 };
@@ -296,7 +306,6 @@ const saveUserMetaEntry = async (profile: UserProfile): Promise<void> => {
       }
     };
     writeLocalCache(CACHE_KEYS.userMeta, updated);
-    if (isWithinNetworkCooldown()) return;
 
     await supabase.from('settings').upsert(
       {
@@ -319,7 +328,6 @@ const removeUserMetaEntry = async (email?: string): Promise<void> => {
     if (emailKey in current) {
       delete current[emailKey];
       writeLocalCache(CACHE_KEYS.userMeta, current);
-      if (isWithinNetworkCooldown()) return;
 
       await supabase.from('settings').upsert(
         {
@@ -462,6 +470,7 @@ export const fetchProfiles = async (forceRefresh = false): Promise<UserProfile[]
 
       if (error) throw error;
 
+      markSupabaseSuccess();
       const list: UserProfile[] = (data || []).map((row) => mergeProfileWithMeta(row, metaMap));
       memoryProfiles = { data: list, fetchedAt: Date.now() };
       writeLocalCache(CACHE_KEYS.profiles, list);
@@ -514,10 +523,6 @@ export const upsertProfile = async (profile: UserProfile) => {
   await saveUserMetaEntry(fullPayload);
   updateLocalProfileCaches(fullPayload, profile.id);
 
-  if (isWithinNetworkCooldown()) {
-    return { data: fullPayload, error: null };
-  }
-
   let dbPayload: Record<string, any> = { ...fullPayload };
   let lastError: any = null;
 
@@ -530,6 +535,7 @@ export const upsertProfile = async (profile: UserProfile) => {
         .maybeSingle();
 
       if (!error) {
+        markSupabaseSuccess();
         const merged = mergeProfileWithMeta(data || dbPayload, {
           [fullPayload.email]: fullPayload
         });
@@ -615,6 +621,7 @@ export const getCurrentUserProfileWithStatus = async (
       }
 
       if (!error && data) {
+        markSupabaseSuccess();
         const merged = mergeProfileWithMeta(data, metaMap);
         updateLocalProfileCaches(merged, userId);
         return { profile: merged, quotaExceeded: false };
@@ -633,6 +640,7 @@ export const getCurrentUserProfileWithStatus = async (
       }
 
       if (!error && data) {
+        markSupabaseSuccess();
         const merged = mergeProfileWithMeta(data, metaMap);
         updateLocalProfileCaches(merged, userId);
         return { profile: merged, quotaExceeded: false };
@@ -667,8 +675,6 @@ export const deleteProfile = async (userId: string, email?: string): Promise<boo
   memoryProfiles = { data: next, fetchedAt: Date.now() };
   writeLocalCache(CACHE_KEYS.profiles, next);
 
-  if (isWithinNetworkCooldown()) return true;
-
   try {
     const { error } = await supabase.from('akun').delete().eq('id', userId);
     if (error && isNetworkFetchError(error)) {
@@ -684,6 +690,7 @@ export const deleteProfile = async (userId: string, email?: string): Promise<boo
     } else if (error) {
       throw error;
     }
+    markSupabaseSuccess();
     return true;
   } catch (err) {
     handleSupabaseFailure('deleteProfile Error', err);
@@ -883,6 +890,33 @@ export const uploadAsset = async (
 };
 
 // --- Settings Functions (Tabel `settings` Supabase + Fallback Lokal) ---
+export interface SaveSettingsResult {
+  success: boolean;
+  savedLocally: boolean;
+  error?: string;
+  missingTable?: boolean;
+}
+
+const stripSupabaseCredentials = (settings: HotelSettings): HotelSettings => {
+  const { supabaseUrl: _u, supabaseAnonKey: _k, ...rest } = settings;
+  return rest as HotelSettings;
+};
+
+const formatSettingsSaveError = (err: unknown): string => {
+  if (isMissingSchemaError(err)) {
+    return 'Tabel "settings" belum dibuat di Supabase Anda. Klik "Salin SQL Tabel" lalu jalankan di Supabase SQL Editor.';
+  }
+  const code = String((err as any)?.code || '');
+  const msg = String((err as any)?.message || err || '');
+  if (code === '42501' || msg.toLowerCase().includes('row-level security') || msg.toLowerCase().includes('permission denied')) {
+    return 'Izin akses tabel "settings" (RLS Policy) ditolak oleh Supabase. Jalankan ulang script SQL Policy di Supabase SQL Editor.';
+  }
+  if (isNetworkFetchError(err)) {
+    return `Koneksi ke server Supabase (${activeSupabaseUrl}) gagal. Pengaturan baru tersimpan di browser lokal, silakan coba simpan ulang saat online.`;
+  }
+  return msg || 'Gagal menyimpan pengaturan ke Supabase.';
+};
+
 export const fetchSettingsFromSupabase = async (
   category: string,
   forceRefresh = false
@@ -893,12 +927,13 @@ export const fetchSettingsFromSupabase = async (
     return cachedMem.data;
   }
 
-  const localCached =
+  const rawLocalCached =
     cachedMem?.data ||
     readLocalCache<HotelSettings>(
       `${CACHE_KEYS.settingsPrefix}${profileId}`,
       `${LEGACY_CACHE_KEYS.settingsPrefix}${profileId}`
     );
+  const localCached = rawLocalCached ? stripSupabaseCredentials(rawLocalCached) : null;
 
   if (!forceRefresh && isWithinNetworkCooldown()) {
     return localCached;
@@ -913,8 +948,9 @@ export const fetchSettingsFromSupabase = async (
 
     if (error) throw error;
 
+    markSupabaseSuccess();
     if (data?.data) {
-      const parsed = data.data as HotelSettings;
+      const parsed = stripSupabaseCredentials(data.data as HotelSettings);
       memorySettings.set(profileId, { data: parsed, fetchedAt: Date.now() });
       writeLocalCache(`${CACHE_KEYS.settingsPrefix}${profileId}`, parsed);
       return parsed;
@@ -927,40 +963,80 @@ export const fetchSettingsFromSupabase = async (
   }
 };
 
+export const saveSettingsToSupabaseWithStatus = async (
+  category: string,
+  hotelSettings: HotelSettings
+): Promise<SaveSettingsResult> => {
+  const profileId = category === 'villa' ? 'villa_profile' : 'hotel_profile';
+  const nowIso = new Date().toISOString();
+  const cleanSettings = stripSupabaseCredentials(hotelSettings);
+  const payload = {
+    ...cleanSettings,
+    bankInfo: cleanSettings.bankInfo ?? '',
+    updated_at: nowIso
+  };
+
+  // Selalu simpan ke cache lokal agar input pengguna (termasuk Nomor Rekening) tidak pernah hilang
+  memorySettings.set(profileId, { data: cleanSettings, fetchedAt: Date.now() });
+  writeLocalCache(`${CACHE_KEYS.settingsPrefix}${profileId}`, cleanSettings);
+
+  try {
+    let { error } = await supabase
+      .from('settings')
+      .upsert(
+        {
+          id: profileId,
+          data: payload,
+          updated_at: nowIso
+        },
+        { onConflict: 'id' }
+      )
+      .select('id')
+      .maybeSingle();
+
+    // Fallback jika tabel `settings` dibuat tanpa kolom `updated_at`
+    if (
+      error &&
+      (String(error.message || '').includes("Could not find the 'updated_at' column") ||
+        String(error.message || '').includes('column "updated_at"'))
+    ) {
+      const retry = await supabase
+        .from('settings')
+        .upsert(
+          {
+            id: profileId,
+            data: payload
+          },
+          { onConflict: 'id' }
+        )
+        .select('id')
+        .maybeSingle();
+      error = retry.error;
+    }
+
+    if (error) throw error;
+
+    markSupabaseSuccess();
+    memorySettings.set(profileId, { data: cleanSettings, fetchedAt: Date.now() });
+    writeLocalCache(`${CACHE_KEYS.settingsPrefix}${profileId}`, cleanSettings);
+    return { success: true, savedLocally: true };
+  } catch (err) {
+    handleSupabaseFailure('Save Settings (Supabase) Error', err);
+    return {
+      success: false,
+      savedLocally: true,
+      missingTable: isMissingSchemaError(err),
+      error: formatSettingsSaveError(err)
+    };
+  }
+};
+
 export const saveSettingsToSupabase = async (
   category: string,
   hotelSettings: HotelSettings
 ): Promise<boolean> => {
-  const profileId = category === 'villa' ? 'villa_profile' : 'hotel_profile';
-  const payload = {
-    ...hotelSettings,
-    updated_at: new Date().toISOString()
-  };
-
-  // Simpan selalu ke cache lokal agar tidak pernah hilang
-  memorySettings.set(profileId, { data: hotelSettings, fetchedAt: Date.now() });
-  writeLocalCache(`${CACHE_KEYS.settingsPrefix}${profileId}`, hotelSettings);
-
-  if (isWithinNetworkCooldown()) {
-    return true;
-  }
-
-  try {
-    const { error } = await supabase.from('settings').upsert(
-      {
-        id: profileId,
-        data: payload,
-        updated_at: new Date().toISOString()
-      },
-      { onConflict: 'id' }
-    );
-
-    if (error) throw error;
-    return true;
-  } catch (err) {
-    handleSupabaseFailure('Save Settings (Supabase) Error', err);
-    return isNetworkFetchError(err);
-  }
+  const res = await saveSettingsToSupabaseWithStatus(category, hotelSettings);
+  return res.success;
 };
 
 // --- Invoices Functions (Tabel `invoices` Supabase + Fallback Lokal) ---
@@ -991,6 +1067,7 @@ export const fetchInvoicesFromSupabase = async (forceRefresh = false): Promise<I
 
       if (error) throw error;
 
+      markSupabaseSuccess();
       const list: Invoice[] = (data || [])
         .filter((row: any) => row?.data)
         .map((row: any) => {
@@ -1033,10 +1110,6 @@ export const upsertInvoiceToSupabase = async (invoice: Invoice): Promise<boolean
   memoryInvoices = { data: next, fetchedAt: Date.now() };
   writeLocalCache(CACHE_KEYS.invoices, next);
 
-  if (isWithinNetworkCooldown()) {
-    return true;
-  }
-
   try {
     const { error } = await supabase.from('invoices').upsert(
       {
@@ -1049,6 +1122,7 @@ export const upsertInvoiceToSupabase = async (invoice: Invoice): Promise<boolean
     );
 
     if (error) throw error;
+    markSupabaseSuccess();
     return true;
   } catch (err) {
     handleSupabaseFailure('Upsert Invoice (Supabase) Error', err);
@@ -1077,11 +1151,6 @@ export const batchUpsertInvoicesToSupabase = async (
   memoryInvoices = { data: mergedList, fetchedAt: Date.now() };
   writeLocalCache(CACHE_KEYS.invoices, mergedList);
 
-  if (isWithinNetworkCooldown()) {
-    onProgress?.(total, total);
-    return { successCount: total, failedCount: 0, quotaExceeded: false };
-  }
-
   let successCount = 0;
   let failedCount = 0;
   const nowIso = new Date().toISOString();
@@ -1101,6 +1170,7 @@ export const batchUpsertInvoicesToSupabase = async (
 
       if (error) throw error;
 
+      markSupabaseSuccess();
       successCount += chunk.length;
       onProgress?.(Math.min(total, successCount), total);
     } catch (err) {
@@ -1129,13 +1199,10 @@ export const deleteInvoiceFromSupabase = async (invoiceId: string): Promise<bool
   memoryInvoices = { data: next, fetchedAt: Date.now() };
   writeLocalCache(CACHE_KEYS.invoices, next);
 
-  if (isWithinNetworkCooldown()) {
-    return true;
-  }
-
   try {
     const { error } = await supabase.from('invoices').delete().eq('id', invoiceId);
     if (error) throw error;
+    markSupabaseSuccess();
     return true;
   } catch (err) {
     handleSupabaseFailure('Delete Invoice (Supabase) Error', err);

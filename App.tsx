@@ -15,7 +15,8 @@ import {
   fetchInvoicesFromSupabase, 
   upsertInvoiceToSupabase, 
   deleteInvoiceFromSupabase,
-  saveSettingsToSupabase, 
+  saveSettingsToSupabaseWithStatus,
+  SaveSettingsResult,
   fetchSettingsFromSupabase,
   onAuthStateChange,
   signOut,
@@ -305,11 +306,11 @@ const App: React.FC = () => {
     return () => clearInterval(checkInterval);
   }, [session, userProfile, activeSessionDurationMs, activeSessionHours]);
 
-  const loadCloudSettings = useCallback(async (category: 'hotel' | 'villa') => {
+  const loadCloudSettings = useCallback(async (category: 'hotel' | 'villa', forceRefresh = false) => {
     if (!session) return;
     setSyncStatus('syncing');
     try {
-      const cloudSettings = await fetchSettingsFromSupabase(category);
+      const cloudSettings = await fetchSettingsFromSupabase(category, forceRefresh);
       if (cloudSettings) {
         const cleanLogo = (url?: string) => (!url || url === './logo.png' || url === '/logo.png' ? '' : url);
         if (category === 'hotel') {
@@ -363,24 +364,34 @@ const App: React.FC = () => {
     }
   }, [session, syncFromCloud]);
 
-  const handleSaveSettings = async (newSettings: HotelSettings, silent = false) => {
-    if (session) {
-      setSyncStatus('syncing');
-      const success = await saveSettingsToSupabase(activeCategory, newSettings);
-      if (success) {
-        if (activeCategory === 'hotel') setHotelSettings(newSettings);
-        else setVillaSettings(newSettings);
-        setSyncStatus('success');
-        if (!silent) {
-          alert('Pengaturan berhasil disimpan ke Supabase!');
-        }
-      } else {
-        setSyncStatus('error');
-        alert('Gagal menyimpan ke Supabase. Periksa koneksi atau ukuran gambar.');
-        loadCloudSettings(activeCategory); 
-      }
-      setTimeout(() => setSyncStatus('idle'), 3000);
+  const handleSaveSettings = async (newSettings: HotelSettings, silent = false): Promise<SaveSettingsResult> => {
+    if (!session) {
+      return { success: false, savedLocally: false, error: 'Sesi login tidak ditemukan. Silakan login kembali.' };
     }
+
+    setSyncStatus('syncing');
+    // Pertahankan perubahan pengguna di state agar input tidak pernah terhapus bila Supabase gagal
+    if (activeCategory === 'hotel') setHotelSettings(newSettings);
+    else setVillaSettings(newSettings);
+
+    const res = await saveSettingsToSupabaseWithStatus(activeCategory, newSettings);
+    if (res.success) {
+      setDbNotice(null);
+      setSyncStatus('success');
+      if (!silent) {
+        alert('Pengaturan berhasil disimpan ke Supabase!');
+      }
+    } else {
+      setSyncStatus('error');
+      if (res.error) {
+        setDbNotice(res.error);
+      }
+      if (!silent) {
+        alert(res.error || 'Gagal menyimpan ke Supabase. Perubahan disimpan sementara di browser lokal.');
+      }
+    }
+    setTimeout(() => setSyncStatus('idle'), 3000);
+    return res;
   };
 
   const performSignOut = async (message?: string) => {
@@ -1076,8 +1087,8 @@ const App: React.FC = () => {
                 onClick={() => {
                   resetSupabaseCooldown();
                   setDbNotice(null);
-                  loadCloudSettings('hotel');
-                  loadCloudSettings('villa');
+                  loadCloudSettings('hotel', true);
+                  loadCloudSettings('villa', true);
                   syncFromCloud(true);
                 }}
                 className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px]"
@@ -1386,6 +1397,7 @@ const App: React.FC = () => {
               <span className="text-[10px] text-indigo-400 font-bold uppercase italic">Ubah Profil & Nomor Rekening Sesuai Kategori</span>
             </div>
             <SettingsPage 
+              category={activeCategory}
               settings={activeSettings} 
               allHotelSettings={{ hotel: hotelSettings, villa: villaSettings }}
               onSave={handleSaveSettings} 

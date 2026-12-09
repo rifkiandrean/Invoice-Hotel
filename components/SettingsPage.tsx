@@ -8,7 +8,9 @@ import {
   upsertProfile,
   deleteProfile,
   fetchInvoicesFromSupabase,
-  batchUpsertInvoicesToSupabase
+  batchUpsertInvoicesToSupabase,
+  SaveSettingsResult,
+  SUPABASE_SETUP_SQL
 } from '../services/supabaseService';
 import { parseBackupFile, ParsedBackupResult } from '../services/backupRestoreService';
 import * as XLSX from 'xlsx';
@@ -18,9 +20,10 @@ import { HOTEL_INFO } from '../constants';
 import { SubscriptionBillingModal, InvoiceStatsSummary } from './SubscriptionBillingModal';
 
 interface Props {
+  category?: 'hotel' | 'villa';
   settings: HotelSettings;
   allHotelSettings?: { hotel: HotelSettings; villa: HotelSettings };
-  onSave: (settings: HotelSettings, silent?: boolean) => Promise<void> | void;
+  onSave: (settings: HotelSettings, silent?: boolean) => Promise<SaveSettingsResult | void> | void;
   currentUserRole?: UserRole;
   invoices?: Invoice[];
   onCurrentUserProfileUpdated?: (profile: UserProfile) => void;
@@ -37,6 +40,7 @@ const LOCKED_ACCOUNTS: Record<string, UserRole> = {
 const SESSION_HOUR_PRESETS = [1, 2, 4, 6, 8, 12, 24, 48, 72, 168];
 
 export const SettingsPage: React.FC<Props> = ({
+  category = 'hotel',
   settings,
   allHotelSettings,
   onSave,
@@ -47,6 +51,12 @@ export const SettingsPage: React.FC<Props> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'profile' | 'accounts' | 'backup'>('profile');
   const [formData, setFormData] = React.useState<HotelSettings>(settings);
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const [profileSaveStatus, setProfileSaveStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    missingTable?: boolean;
+  } | null>(null);
   const [isUploading, setIsUploading] = useState<string | null>(null);
   const [assetStatus, setAssetStatus] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [brokenAssets, setBrokenAssets] = useState<{ logo?: boolean; signature?: boolean; stamp?: boolean }>({});
@@ -89,6 +99,10 @@ export const SettingsPage: React.FC<Props> = ({
     setFormData(settings);
     setBrokenAssets({});
   }, [settings]);
+
+  useEffect(() => {
+    setProfileSaveStatus(null);
+  }, [category]);
 
   const loadInvoiceStats = async () => {
     setIsLoadingStats(true);
@@ -141,9 +155,38 @@ export const SettingsPage: React.FC<Props> = ({
     setProfiles(processedData as UserProfile[]);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    onSave(formData);
+    setIsSavingProfile(true);
+    setProfileSaveStatus(null);
+    const cleanedFormData: HotelSettings = {
+      ...formData,
+      bankInfo: (formData.bankInfo || '').trim()
+    };
+    setFormData(cleanedFormData);
+    try {
+      const result = await onSave(cleanedFormData, true);
+      const label = category === 'villa' ? 'Villa' : 'Hotel';
+      if (result && !result.success) {
+        setProfileSaveStatus({
+          type: 'error',
+          text: result.error || `Gagal menyimpan pengaturan ${label} ke Supabase. Data disimpan sementara di browser lokal.`,
+          missingTable: result.missingTable
+        });
+      } else {
+        setProfileSaveStatus({
+          type: 'success',
+          text: `Profil ${label} & Nomor Rekening berhasil disimpan ke Supabase!`
+        });
+      }
+    } catch (err: any) {
+      setProfileSaveStatus({
+        type: 'error',
+        text: err?.message || 'Terjadi kesalahan saat menyimpan pengaturan ke Supabase.'
+      });
+    } finally {
+      setIsSavingProfile(false);
+    }
   };
 
   const handleCreateUser = async (e: React.FormEvent) => {
@@ -308,16 +351,23 @@ export const SettingsPage: React.FC<Props> = ({
         ...(field === 'logo' && updatedData.stamp === dataUrl ? { stamp: false } : {})
       }));
 
-      await onSave(updatedData, true);
+      const saveRes = await onSave(updatedData, true);
       const labelMap = {
         logo: 'Logo Hotel',
         signature: 'Tanda Tangan (otomatis dibuat transparan)',
         stamp: 'Cap Hotel'
       };
-      setAssetStatus({
-        type: 'success',
-        text: `${labelMap[field]} berhasil diunggah dan disimpan ke Supabase.`
-      });
+      if (saveRes && !saveRes.success) {
+        setAssetStatus({
+          type: 'error',
+          text: saveRes.error || `${labelMap[field]} gagal disimpan ke Supabase (tersimpan sementara di browser lokal).`
+        });
+      } else {
+        setAssetStatus({
+          type: 'success',
+          text: `${labelMap[field]} berhasil diunggah dan disimpan ke Supabase.`
+        });
+      }
     } catch (error: any) {
       console.error('Upload error:', error);
       const msg = error?.message || 'Gagal mengunggah gambar. Pastikan file berupa gambar valid (PNG/JPG).';
@@ -333,12 +383,19 @@ export const SettingsPage: React.FC<Props> = ({
     const updatedData: HotelSettings = { ...formData, [field]: '' };
     setFormData(updatedData);
     setBrokenAssets(prev => ({ ...prev, [field]: false }));
-    await onSave(updatedData, true);
+    const saveRes = await onSave(updatedData, true);
     const labelMap = { logo: 'Logo Hotel', signature: 'Tanda Tangan', stamp: 'Cap Hotel' };
-    setAssetStatus({
-      type: 'success',
-      text: `${labelMap[field]} telah dihapus. Silakan unggah gambar baru.`
-    });
+    if (saveRes && !saveRes.success) {
+      setAssetStatus({
+        type: 'error',
+        text: saveRes.error || `${labelMap[field]} gagal dihapus dari Supabase.`
+      });
+    } else {
+      setAssetStatus({
+        type: 'success',
+        text: `${labelMap[field]} telah dihapus. Silakan unggah gambar baru.`
+      });
+    }
   };
 
   const canManageAccounts = currentUserRole === 'admin' || currentUserRole === 'super-admin';
@@ -1258,8 +1315,54 @@ export const SettingsPage: React.FC<Props> = ({
               </div>
             </div>
 
+            {profileSaveStatus && (
+              <div
+                className={`px-4 py-3 rounded-xl text-xs font-semibold border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                  profileSaveStatus.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                <span>{profileSaveStatus.text}</span>
+                {profileSaveStatus.missingTable && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
+                        setProfileSaveStatus((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                text: 'SQL tabel berhasil disalin! Jalankan di Supabase SQL Editor lalu klik Simpan kembali.'
+                              }
+                            : prev
+                        );
+                      } catch {
+                        // ignore clipboard errors
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] shrink-0"
+                  >
+                    Salin SQL Tabel
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="pt-6 border-t border-slate-100 flex justify-end">
-              <button type="submit" className="bg-indigo-600 text-white px-10 py-3 rounded-xl font-bold hover:bg-indigo-700 transition-all shadow-lg active:scale-95">Update Profil Hotel</button>
+              <button
+                type="submit"
+                disabled={isSavingProfile}
+                className="bg-indigo-600 disabled:bg-indigo-400 text-white px-10 py-3 rounded-xl font-bold hover:bg-indigo-700 transition-all shadow-lg active:scale-95 flex items-center gap-2"
+              >
+                {isSavingProfile && (
+                  <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                )}
+                {isSavingProfile
+                  ? 'Menyimpan ke Supabase...'
+                  : `Update Profil ${category === 'villa' ? 'Villa' : 'Hotel'}`}
+              </button>
             </div>
           </form>
         ) : activeTab === 'accounts' ? (
