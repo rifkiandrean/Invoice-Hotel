@@ -9,8 +9,8 @@ export const HOTEL_INFO = {
   website: '-',
   logo: '',
   bankInfo: 'Bank Mandiri: 1770021861510 a.n BLUE ORCHID FAMILY HOTEL',
-  supabaseUrl: 'https://jdnbyrxburhwuzwqmjki.supabase.co',
-  supabaseAnonKey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpkbmJ5cnhidXJod3V6d3FtamtpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjkwMDIyMDEsImV4cCI6MjA4NDU3ODIwMX0.tDhRWoKJr-E8kEV4zE9-AIBKa9_sih8_bWTlGaplNLQ'
+  supabaseUrl: 'https://dsmkgfxsrbzpwdprstnn.supabase.co',
+  supabaseAnonKey: 'sb_publishable_V-_n46VimIt51dVNW3YF9g_Tz4GXBHE'
 };
 
 export const VILLA_INFO = {
@@ -21,8 +21,8 @@ export const VILLA_INFO = {
   website: '-',
   logo: '',
   bankInfo: 'Bank Mandiri: 1770021861510 a.n BLUE ORCHID VILLA',
-  supabaseUrl: 'https://jdnbyrxburhwuzwqmjki.supabase.co',
-  supabaseAnonKey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpkbmJ5cnhidXJod3V6d3FtamtpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjkwMDIyMDEsImV4cCI6MjA4NDU3ODIwMX0.tDhRWoKJr-E8kEV4zE9-AIBKa9_sih8_bWTlGaplNLQ'
+  supabaseUrl: 'https://dsmkgfxsrbzpwdprstnn.supabase.co',
+  supabaseAnonKey: 'sb_publishable_V-_n46VimIt51dVNW3YF9g_Tz4GXBHE'
 };
 
 export const ROOM_TYPES = [

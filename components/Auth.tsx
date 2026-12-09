@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { signInWithGoogle } from '../services/firebaseService';
+import { signInWithGoogle } from '../services/supabaseService';
 
 interface Props {
   hotelName: string;
@@ -90,7 +90,7 @@ export const Auth: React.FC<Props> = ({ hotelName }) => {
 
           <div className="text-center pt-2">
             <p className="text-[11px] text-slate-400 font-medium">
-              🔒 Akses aman terverifikasi Firebase Authentication
+              🔒 Akses aman terverifikasi Google &amp; Supabase Database
             </p>
           </div>
         </div>

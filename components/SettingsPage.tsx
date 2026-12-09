@@ -7,9 +7,9 @@ import {
   signUpNewUser, 
   upsertProfile,
   deleteProfile,
-  fetchInvoicesFromFirebase,
-  batchUpsertInvoicesToFirebase
-} from '../services/firebaseService';
+  fetchInvoicesFromSupabase,
+  batchUpsertInvoicesToSupabase
+} from '../services/supabaseService';
 import { parseBackupFile, ParsedBackupResult } from '../services/backupRestoreService';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
@@ -93,7 +93,7 @@ export const SettingsPage: React.FC<Props> = ({
   const loadInvoiceStats = async () => {
     setIsLoadingStats(true);
     try {
-      const allInvoices = invoices && invoices.length > 0 ? invoices : await fetchInvoicesFromFirebase();
+      const allInvoices = invoices && invoices.length > 0 ? invoices : await fetchInvoicesFromSupabase();
       const totalInvoices = allInvoices.length;
       const totalItems = allInvoices.reduce((sum, inv) => sum + (inv.items?.length || 0), 0);
       const hotelInvoices = allInvoices.filter(inv => (inv.category || 'hotel') === 'hotel').length;
@@ -316,7 +316,7 @@ export const SettingsPage: React.FC<Props> = ({
       };
       setAssetStatus({
         type: 'success',
-        text: `${labelMap[field]} berhasil diunggah dan disimpan ke Firebase.`
+        text: `${labelMap[field]} berhasil diunggah dan disimpan ke Supabase.`
       });
     } catch (error: any) {
       console.error('Upload error:', error);
@@ -348,8 +348,8 @@ export const SettingsPage: React.FC<Props> = ({
     setIsExporting(true);
     setExportStatus('Mengambil data dari database...');
     try {
-      // 1. Fetch Invoices from Firebase
-      const invoices = await fetchInvoicesFromFirebase();
+      // 1. Fetch Invoices from Supabase
+      const invoices = await fetchInvoicesFromSupabase();
       setExportStatus(`Memproses ${invoices.length} data tagihan...`);
 
       // 2. Prepare Invoices Sheet Data
@@ -455,7 +455,7 @@ export const SettingsPage: React.FC<Props> = ({
     setIsExportingPdf(true);
     setExportStatus('Mengambil seluruh data invoice & item dari database...');
     try {
-      const allInvoices = await fetchInvoicesFromFirebase();
+      const allInvoices = await fetchInvoicesFromSupabase();
       const totalItemsCount = allInvoices.reduce((sum, inv) => sum + (inv.items?.length || 0), 0);
       setExportStatus(`Menyusun dokumen PDF (${allInvoices.length} invoice, ${totalItemsCount} item)...`);
 
@@ -851,7 +851,7 @@ export const SettingsPage: React.FC<Props> = ({
   const handleExportToJson = async () => {
     setExportStatus('Menyiapkan file backup JSON lengkap...');
     try {
-      const allInvoices = invoices && invoices.length > 0 ? invoices : await fetchInvoicesFromFirebase();
+      const allInvoices = invoices && invoices.length > 0 ? invoices : await fetchInvoicesFromSupabase();
       const payload = {
         exportedAt: new Date().toISOString(),
         app: 'VELL HOTEL - Blue Orchid Hotel',
@@ -932,11 +932,11 @@ export const SettingsPage: React.FC<Props> = ({
     setImportError(null);
     setImportSuccess(null);
 
-    // Gunakan state invoices yang sudah ada jika tersedia, atau ambil dari Firebase jika kosong
+    // Gunakan state invoices yang sudah ada jika tersedia, atau ambil dari Supabase jika kosong
     let currentList = invoices || [];
     if (currentList.length === 0) {
       try {
-        currentList = await fetchInvoicesFromFirebase();
+        currentList = await fetchInvoicesFromSupabase();
       } catch {
         currentList = [];
       }
@@ -983,7 +983,7 @@ export const SettingsPage: React.FC<Props> = ({
     setImportProgress({ done: 0, total: toSave.length });
 
     try {
-      const res = await batchUpsertInvoicesToFirebase(toSave, (done, total) => {
+      const res = await batchUpsertInvoicesToSupabase(toSave, (done, total) => {
         setImportProgress({ done, total });
       });
 
@@ -996,11 +996,7 @@ export const SettingsPage: React.FC<Props> = ({
         }));
       }
 
-      if (res.quotaExceeded) {
-        setImportError(
-          `Berhasil mengisi ${res.successCount} dari ${toSave.length} invoice sebelum kuota harian Firestore tercapai. Sisanya dapat dilanjutkan setelah reset kuota atau upgrade database.`
-        );
-      } else if (res.failedCount > 0) {
+      if (res.failedCount > 0) {
         setImportError(
           `Sebagian data berhasil diunggah (${res.successCount} berhasil, ${res.failedCount} gagal). Periksa koneksi atau izin akun Anda.`
         );
@@ -1135,7 +1131,7 @@ export const SettingsPage: React.FC<Props> = ({
                   <svg className="w-5 h-5 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" /></svg>
                   Media &amp; Aset Digital
                 </h3>
-                <span className="text-[11px] text-slate-400">Otomatis terkompresi &amp; tersimpan langsung ke Firebase</span>
+                <span className="text-[11px] text-slate-400">Otomatis terkompresi &amp; tersimpan langsung ke Supabase</span>
               </div>
 
               {assetStatus && (
@@ -1762,7 +1758,7 @@ export const SettingsPage: React.FC<Props> = ({
                     Pulihkan / Isi Database Otomatis dari File Backup (Excel / PDF / JSON)
                   </h3>
                   <p className="text-xs text-indigo-800/80 mt-1 leading-relaxed">
-                    Unggah file <strong>Backup Excel (.xlsx)</strong>, <strong>Backup PDF Full (.pdf)</strong>, atau <strong>JSON (.json)</strong> yang pernah Anda unduh sebelumnya untuk mengisi database saat ini (atau database Firebase baru) secara otomatis dan massal.
+                    Unggah file <strong>Backup Excel (.xlsx)</strong>, <strong>Backup PDF Full (.pdf)</strong>, atau <strong>JSON (.json)</strong> yang pernah Anda unduh sebelumnya untuk mengisi database Supabase secara otomatis dan massal.
                   </p>
                 </div>
               </div>

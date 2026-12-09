@@ -12,19 +12,20 @@ import { DesktopInvoiceForm } from './components/desktop/DesktopInvoiceForm';
 import { HotelStatisticsPage } from './components/HotelStatisticsPage';
 import { ROOM_TYPES, VILLA_ROOM_TYPES, GUEST_TYPES, HOTEL_INFO, VILLA_INFO, TAX_RATE } from './constants';
 import { 
-  fetchInvoicesFromFirebase, 
-  upsertInvoiceToFirebase, 
-  deleteInvoiceFromFirebase,
-  saveSettingsToFirebase, 
-  fetchSettingsFromFirebase,
+  fetchInvoicesFromSupabase, 
+  upsertInvoiceToSupabase, 
+  deleteInvoiceFromSupabase,
+  saveSettingsToSupabase, 
+  fetchSettingsFromSupabase,
   onAuthStateChange,
   signOut,
   getCurrentUserProfileWithStatus,
   upsertProfile,
   fetchProfiles,
-  onFirestoreQuotaExceeded,
-  FIRESTORE_QUOTA_UPGRADE_URL
-} from './services/firebaseService';
+  onDatabaseError,
+  resetSupabaseCooldown,
+  SUPABASE_SETUP_SQL
+} from './services/supabaseService';
 import { generatePersonalizedNote } from './services/geminiService';
 
 declare var html2pdf: any;
@@ -71,7 +72,7 @@ const App: React.FC = () => {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [currentInvoice, setCurrentInvoice] = useState<Invoice | null>(null);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'success' | 'error'>('idle');
-  const [quotaNotice, setQuotaNotice] = useState<string | null>(null);
+  const [dbNotice, setDbNotice] = useState<string | null>(null);
   const [isGeneratingNote, setIsGeneratingNote] = useState(false);
   
   const [showPinModal, setShowPinModal] = useState(false);
@@ -149,10 +150,10 @@ const App: React.FC = () => {
     return () => clearInterval(timer);
   }, []);
 
-  // Pantau error kuota harian Firestore agar user mendapat info jelas
+  // Pantau error koneksi/akses database Supabase bila terjadi kendala
   useEffect(() => {
-    const unsubscribe = onFirestoreQuotaExceeded((msg) => {
-      setQuotaNotice(msg);
+    const unsubscribe = onDatabaseError((msg) => {
+      setDbNotice(msg);
     });
     return unsubscribe;
   }, []);
@@ -162,7 +163,11 @@ const App: React.FC = () => {
       setSession(newSession);
       if (newSession?.user) {
         const email = newSession.user.email?.toLowerCase();
-        const { profile: initialProfile, quotaExceeded } = await getCurrentUserProfileWithStatus(newSession.user.id);
+        const { profile: initialProfile, quotaExceeded } = await getCurrentUserProfileWithStatus(
+          newSession.user.id,
+          false,
+          email
+        );
         let profile = initialProfile;
         
         // Hanya cari ke daftar akun jika profil tidak ditemukan DAN bukan karena kuota habis,
@@ -304,7 +309,7 @@ const App: React.FC = () => {
     if (!session) return;
     setSyncStatus('syncing');
     try {
-      const cloudSettings = await fetchSettingsFromFirebase(category);
+      const cloudSettings = await fetchSettingsFromSupabase(category);
       if (cloudSettings) {
         const cleanLogo = (url?: string) => (!url || url === './logo.png' || url === '/logo.png' ? '' : url);
         if (category === 'hotel') {
@@ -341,7 +346,7 @@ const App: React.FC = () => {
     if (!session) return;
     setSyncStatus('syncing');
     try {
-      const cloudInvoices = await fetchInvoicesFromFirebase(forceRefresh);
+      const cloudInvoices = await fetchInvoicesFromSupabase(forceRefresh);
       setInvoices(cloudInvoices);
       setSyncStatus('success');
     } catch (error) {
@@ -361,17 +366,17 @@ const App: React.FC = () => {
   const handleSaveSettings = async (newSettings: HotelSettings, silent = false) => {
     if (session) {
       setSyncStatus('syncing');
-      const success = await saveSettingsToFirebase(activeCategory, newSettings);
+      const success = await saveSettingsToSupabase(activeCategory, newSettings);
       if (success) {
         if (activeCategory === 'hotel') setHotelSettings(newSettings);
         else setVillaSettings(newSettings);
         setSyncStatus('success');
         if (!silent) {
-          alert('Pengaturan berhasil disimpan ke Firebase!');
+          alert('Pengaturan berhasil disimpan ke Supabase!');
         }
       } else {
         setSyncStatus('error');
-        alert('Gagal menyimpan ke Firebase. Periksa koneksi atau ukuran gambar.');
+        alert('Gagal menyimpan ke Supabase. Periksa koneksi atau ukuran gambar.');
         loadCloudSettings(activeCategory); 
       }
       setTimeout(() => setSyncStatus('idle'), 3000);
@@ -424,7 +429,7 @@ const App: React.FC = () => {
 
     if (session) {
       setSyncStatus('syncing');
-      const success = await upsertInvoiceToFirebase(finalizedInvoice);
+      const success = await upsertInvoiceToSupabase(finalizedInvoice);
       if (success) {
         setInvoices(prev => {
           const exists = prev.some(inv => inv.id === finalizedInvoice.id);
@@ -435,7 +440,7 @@ const App: React.FC = () => {
         setSyncStatus('success');
       } else {
         setSyncStatus('error');
-        alert('Gagal menyimpan invoice ke Firebase.');
+        alert('Gagal menyimpan invoice ke Supabase.');
       }
       setTimeout(() => setSyncStatus('idle'), 3000);
     }
@@ -454,7 +459,7 @@ const App: React.FC = () => {
 
     setSyncStatus('syncing');
     try {
-      const success = await deleteInvoiceFromFirebase(invoiceToDelete.id);
+      const success = await deleteInvoiceFromSupabase(invoiceToDelete.id);
       if (success) {
         setInvoices(prev => prev.filter(inv => inv.id !== invoiceToDelete.id));
         if (currentInvoice?.id === invoiceToDelete.id) {
@@ -1041,38 +1046,52 @@ const App: React.FC = () => {
       </aside>
 
       <main className="flex-1 overflow-hidden flex flex-col relative">
-        {quotaNotice && (
+        {dbNotice && (
           <div className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0 no-print">
             <div className="flex items-start sm:items-center gap-2">
               <span className="text-amber-600 font-black">!</span>
               <p className="leading-snug">
-                <strong>Kuota Baca Harian Firestore Tercapai:</strong> Data yang tampil menggunakan cache lokal terakhir. Kuota gratis akan otomatis tereset besok, atau cek detail di{' '}
-                <a
-                  href="https://firebase.google.com/pricing#cloud-firestore"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="underline font-bold text-amber-950 hover:text-indigo-700"
-                >
-                  Spark Plan (Enterprise)
-                </a>{' '}
-                dan{' '}
-                <a
-                  href={FIRESTORE_QUOTA_UPGRADE_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="underline font-bold text-indigo-700 hover:text-indigo-900"
-                >
-                  Firebase Console Database
-                </a>.
+                <strong>Mode Penyimpanan Lokal Aktif:</strong> {dbNotice}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setQuotaNotice(null)}
-              className="self-end sm:self-center px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[10px] shrink-0"
-            >
-              Tutup
-            </button>
+            <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
+              {dbNotice.includes('Salin SQL Tabel') && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
+                      alert('Script SQL tabel Supabase berhasil disalin! Tempel dan klik Run di menu SQL Editor pada dashboard Supabase Anda.');
+                    } catch {
+                      alert('Gagal menyalin otomatis. Anda dapat menyalin script SQL dari pesan asisten.');
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px]"
+                >
+                  Salin SQL Tabel
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  resetSupabaseCooldown();
+                  setDbNotice(null);
+                  loadCloudSettings('hotel');
+                  loadCloudSettings('villa');
+                  syncFromCloud(true);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px]"
+              >
+                Coba Hubungkan Ulang
+              </button>
+              <button
+                type="button"
+                onClick={() => setDbNotice(null)}
+                className="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[10px]"
+              >
+                Tutup
+              </button>
+            </div>
           </div>
         )}
         {viewMode === 'list' && (
@@ -1176,7 +1195,15 @@ const App: React.FC = () => {
               <div className="flex justify-between items-end mb-6">
                 <div className="flex items-center gap-3">
                   <h2 className="text-xl lg:text-2xl font-bold text-slate-900">Dashboard {activeCategory === 'villa' ? 'Villa' : 'Hotel'}</h2>
-                  <button onClick={syncFromCloud} className="p-2 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-full transition-all">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetSupabaseCooldown();
+                      syncFromCloud(true);
+                    }}
+                    className="p-2 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-full transition-all"
+                    title="Muat Ulang Data"
+                  >
                     <svg className={`w-4 h-4 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357-2H15" /></svg>
                   </button>
                 </div>
