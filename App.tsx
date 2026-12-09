@@ -1,11 +1,13 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Invoice, ViewMode, InvoiceItem, Payment, HotelSettings, UserProfile, BannerSlide } from './types';
+import { Invoice, ViewMode, InvoiceItem, Payment, HotelSettings, UserProfile, BannerSlide, RoomUnit, RoomReservation } from './types';
 import { InvoicePreview } from './components/InvoicePreview';
 import { SettingsPage } from './components/SettingsPage';
 import { Auth } from './components/Auth';
 import { SubscriptionBlock } from './components/SubscriptionBlock';
 import { SubscriptionBillingModal, InvoiceStatsSummary } from './components/SubscriptionBillingModal';
+import { PaymentBillingPage } from './components/PaymentBillingPage';
+import { RoomCalendarReservationPage } from './components/RoomCalendarReservationPage';
 import { MobileDashboardList } from './components/mobile/MobileDashboardList';
 import { DesktopDashboardTable } from './components/desktop/DesktopDashboardTable';
 import { MobileInvoiceForm } from './components/mobile/MobileInvoiceForm';
@@ -18,7 +20,8 @@ import {
   HOTEL_INFO,
   VILLA_INFO,
   TAX_RATE,
-  DEFAULT_DASHBOARD_BANNERS
+  DEFAULT_DASHBOARD_BANNERS,
+  DEFAULT_ROOMS
 } from './constants';
 import { 
   fetchInvoicesFromSupabase, 
@@ -29,6 +32,10 @@ import {
   fetchSettingsFromSupabase,
   fetchDashboardBannersFromSupabase,
   saveDashboardBannersToSupabaseWithStatus,
+  fetchRoomsFromSupabase,
+  saveRoomsToSupabaseWithStatus,
+  fetchReservationsFromSupabase,
+  saveReservationsToSupabaseWithStatus,
   onAuthStateChange,
   signOut,
   getCurrentUserProfileWithStatus,
@@ -36,6 +43,7 @@ import {
   fetchProfiles,
   onDatabaseError,
   resetSupabaseCooldown,
+  subscribeToSupabaseRealtime,
   SUPABASE_SETUP_SQL
 } from './services/supabaseService';
 import { generatePersonalizedNote } from './services/geminiService';
@@ -70,6 +78,11 @@ const App: React.FC = () => {
   const [dbNotice, setDbNotice] = useState<string | null>(null);
   const [isGeneratingNote, setIsGeneratingNote] = useState(false);
   const [dashboardBanners, setDashboardBanners] = useState<BannerSlide[]>(DEFAULT_DASHBOARD_BANNERS);
+  const [rooms, setRooms] = useState<RoomUnit[]>(DEFAULT_ROOMS);
+  const [reservations, setReservations] = useState<RoomReservation[]>([]);
+  const [pendingReservationInvoiceLink, setPendingReservationInvoiceLink] = useState<{ reservationId: string; invoiceId: string } | null>(null);
+  const lastAutoSavedInvoiceRef = useRef<string>('');
+  const lastVisibilitySyncRef = useRef<number>(0);
   const [unpaidAccounts, setUnpaidAccounts] = useState<UserProfile[]>([]);
   const [billingNoticeProfile, setBillingNoticeProfile] = useState<UserProfile | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'profile' | 'banners' | 'accounts' | 'backup' | undefined>(undefined);
@@ -342,12 +355,34 @@ const App: React.FC = () => {
     if (!session) return;
     try {
       const cloudBanners = await fetchDashboardBannersFromSupabase(forceRefresh);
-      if (cloudBanners && cloudBanners.length > 0) {
+      if (Array.isArray(cloudBanners) && cloudBanners.length > 0) {
         setDashboardBanners(cloudBanners);
         setCurrentBannerIndex((prev) => (prev >= cloudBanners.length ? 0 : prev));
       }
     } catch (error) {
       console.error('Failed to load dashboard banners:', error);
+    }
+  }, [session]);
+
+  const loadCloudRooms = useCallback(async (forceRefresh = false) => {
+    if (!session) return;
+    try {
+      const cloudRooms = await fetchRoomsFromSupabase(forceRefresh);
+      if (Array.isArray(cloudRooms) && cloudRooms.length > 0) {
+        setRooms(cloudRooms);
+      }
+    } catch (error) {
+      console.error('Failed to load rooms:', error);
+    }
+  }, [session]);
+
+  const loadCloudReservations = useCallback(async (forceRefresh = false) => {
+    if (!session) return;
+    try {
+      const cloudReservations = await fetchReservationsFromSupabase(forceRefresh);
+      setReservations(Array.isArray(cloudReservations) ? cloudReservations : []);
+    } catch (error) {
+      console.error('Failed to load reservations:', error);
     }
   }, [session]);
 
@@ -360,7 +395,7 @@ const App: React.FC = () => {
     if (!isAdmin) return;
     try {
       const allProfiles = await fetchProfiles(forceRefresh);
-      setUnpaidAccounts(allProfiles.filter(isProfilePaymentUnpaid));
+      setUnpaidAccounts(Array.isArray(allProfiles) ? allProfiles.filter(isProfilePaymentUnpaid) : []);
     } catch (error) {
       console.error('Failed to check unpaid accounts:', error);
     }
@@ -371,8 +406,10 @@ const App: React.FC = () => {
       loadCloudSettings('hotel');
       loadCloudSettings('villa');
       loadCloudBanners();
+      loadCloudRooms();
+      loadCloudReservations();
     }
-  }, [session, loadCloudSettings, loadCloudBanners]);
+  }, [session, loadCloudSettings, loadCloudBanners, loadCloudRooms, loadCloudReservations]);
 
   useEffect(() => {
     if (session && userProfile) {
@@ -385,7 +422,7 @@ const App: React.FC = () => {
     setSyncStatus('syncing');
     try {
       const cloudInvoices = await fetchInvoicesFromSupabase(forceRefresh);
-      setInvoices(cloudInvoices);
+      setInvoices(Array.isArray(cloudInvoices) ? cloudInvoices : []);
       setSyncStatus('success');
     } catch (error) {
       setSyncStatus('error');
@@ -400,6 +437,165 @@ const App: React.FC = () => {
       syncFromCloud(false);
     }
   }, [session, syncFromCloud]);
+
+  // Refresh profil pengguna aktif ketika data akun diperbarui secara real-time di Supabase
+  const refreshCurrentUserProfile = useCallback(async () => {
+    if (!session?.user) return;
+    try {
+      const email = session.user.email?.toLowerCase();
+      const { profile } = await getCurrentUserProfileWithStatus(session.user.id, true, email);
+      if (profile) {
+        setUserProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...profile,
+                fullName: profile.fullName || prev.fullName,
+                photoURL: profile.photoURL || prev.photoURL
+              }
+            : profile
+        );
+      }
+    } catch (error) {
+      console.error('Failed to refresh user profile:', error);
+    }
+  }, [session]);
+
+  // Sinkronisasi Real-Time Supabase (Postgres Changes + Broadcast WebSocket) & Reconnect Sync
+  useEffect(() => {
+    if (!session) return;
+
+    const debounceTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+    const schedule = (key: string, fn: () => void, delayMs = 200) => {
+      if (debounceTimers[key]) clearTimeout(debounceTimers[key]);
+      debounceTimers[key] = setTimeout(fn, delayMs);
+    };
+
+    const unsubscribeRealtime = subscribeToSupabaseRealtime({
+      onInvoicesChanged: () => schedule('invoices', () => syncFromCloud(true)),
+      onSettingsChanged: (category) =>
+        schedule(`settings_${category}`, () => loadCloudSettings(category, true)),
+      onBannersChanged: () => schedule('banners', () => loadCloudBanners(true)),
+      onRoomsChanged: () => schedule('rooms', () => loadCloudRooms(true)),
+      onReservationsChanged: () => schedule('reservations', () => loadCloudReservations(true)),
+      onProfilesChanged: () =>
+        schedule('profiles', () => {
+          loadUnpaidAccountsSummary(true);
+          refreshCurrentUserProfile();
+        })
+    });
+
+    const handleReconnectSync = () => {
+      if (!navigator.onLine) return;
+      const now = Date.now();
+      if (now - lastVisibilitySyncRef.current < 10000) return;
+      lastVisibilitySyncRef.current = now;
+      loadCloudSettings('hotel', true);
+      loadCloudSettings('villa', true);
+      loadCloudBanners(true);
+      loadCloudRooms(true);
+      loadCloudReservations(true);
+      syncFromCloud(true);
+      loadUnpaidAccountsSummary(true);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        handleReconnectSync();
+      }
+    };
+
+    window.addEventListener('online', handleReconnectSync);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      Object.values(debounceTimers).forEach((t) => clearTimeout(t));
+      unsubscribeRealtime();
+      window.removeEventListener('online', handleReconnectSync);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [
+    session,
+    syncFromCloud,
+    loadCloudSettings,
+    loadCloudBanners,
+    loadCloudRooms,
+    loadCloudReservations,
+    loadUnpaidAccountsSummary,
+    refreshCurrentUserProfile
+  ]);
+
+  // Auto-save real-time ke Supabase saat mengedit / membuat invoice (debounce 1 detik)
+  useEffect(() => {
+    if (!session || viewMode !== 'create' || !currentInvoice) return;
+
+    const currentSnapshot = JSON.stringify(currentInvoice);
+    if (currentSnapshot === lastAutoSavedInvoiceRef.current) return;
+
+    const existingInv = invoices.find((inv) => inv.id === currentInvoice.id);
+    if (existingInv && JSON.stringify(existingInv) === currentSnapshot) {
+      lastAutoSavedInvoiceRef.current = currentSnapshot;
+      return;
+    }
+
+    const hasMeaningfulContent =
+      Boolean(existingInv) ||
+      (currentInvoice.guest?.name || '').trim().length > 0 ||
+      (currentInvoice.stay?.roomNumber || '').trim().length > 0 ||
+      (currentInvoice.payments?.length || 0) > 0 ||
+      (currentInvoice.items || []).some(
+        (item) => (Number(item.unitPrice) || 0) > 0 || (item.description || '').trim().length > 0
+      );
+
+    if (!hasMeaningfulContent) return;
+
+    const isDuplicateNumber = invoices.some(
+      (inv) => inv.invoiceNumber === currentInvoice.invoiceNumber && inv.id !== currentInvoice.id
+    );
+    if (isDuplicateNumber) return;
+
+    const timer = setTimeout(async () => {
+      const finalizedInvoice: Invoice = { ...currentInvoice, hotelSnap: activeSettings };
+      const finalizedSnapshot = JSON.stringify(finalizedInvoice);
+      if (finalizedSnapshot === lastAutoSavedInvoiceRef.current) return;
+
+      lastAutoSavedInvoiceRef.current = finalizedSnapshot;
+      setSyncStatus('syncing');
+      const success = await upsertInvoiceToSupabase(finalizedInvoice);
+      if (success) {
+        setInvoices((prev) => {
+          const exists = prev.some((inv) => inv.id === finalizedInvoice.id);
+          return exists
+            ? prev.map((inv) => (inv.id === finalizedInvoice.id ? finalizedInvoice : inv))
+            : [finalizedInvoice, ...prev];
+        });
+        if (pendingReservationInvoiceLink && pendingReservationInvoiceLink.invoiceId === finalizedInvoice.id) {
+          const linkResId = pendingReservationInvoiceLink.reservationId;
+          setPendingReservationInvoiceLink(null);
+          const updatedReservations = reservations.map((r) =>
+            r.id === linkResId
+              ? { ...r, invoiceId: finalizedInvoice.id, updatedAt: new Date().toISOString() }
+              : r
+          );
+          await handleSaveReservations(updatedReservations);
+        }
+        setSyncStatus('success');
+      } else {
+        setSyncStatus('error');
+      }
+      setTimeout(() => setSyncStatus('idle'), 2000);
+    }, 1000);
+
+    return () => clearTimeout(timer);
+  }, [
+    session,
+    viewMode,
+    currentInvoice,
+    invoices,
+    activeSettings,
+    pendingReservationInvoiceLink,
+    reservations
+  ]);
 
   const handleSaveSettings = async (newSettings: HotelSettings, silent = false): Promise<SaveSettingsResult> => {
     if (!session) {
@@ -454,6 +650,46 @@ const App: React.FC = () => {
     return res;
   };
 
+  const handleSaveRooms = async (nextRooms: RoomUnit[]): Promise<SaveSettingsResult> => {
+    if (!session) {
+      return { success: false, savedLocally: false, error: 'Sesi login tidak ditemukan. Silakan login kembali.' };
+    }
+
+    setSyncStatus('syncing');
+    setRooms(nextRooms);
+
+    const res = await saveRoomsToSupabaseWithStatus(nextRooms);
+    if (res.success) {
+      setDbNotice(null);
+      setSyncStatus('success');
+    } else {
+      setSyncStatus('error');
+      if (res.error) setDbNotice(res.error);
+    }
+    setTimeout(() => setSyncStatus('idle'), 3000);
+    return res;
+  };
+
+  const handleSaveReservations = async (nextReservations: RoomReservation[]): Promise<SaveSettingsResult> => {
+    if (!session) {
+      return { success: false, savedLocally: false, error: 'Sesi login tidak ditemukan. Silakan login kembali.' };
+    }
+
+    setSyncStatus('syncing');
+    setReservations(nextReservations);
+
+    const res = await saveReservationsToSupabaseWithStatus(nextReservations);
+    if (res.success) {
+      setDbNotice(null);
+      setSyncStatus('success');
+    } else {
+      setSyncStatus('error');
+      if (res.error) setDbNotice(res.error);
+    }
+    setTimeout(() => setSyncStatus('idle'), 3000);
+    return res;
+  };
+
   const performSignOut = async (message?: string) => {
     try {
       localStorage.removeItem('hotelflow_login_timestamp');
@@ -494,6 +730,7 @@ const App: React.FC = () => {
     }
 
     const finalizedInvoice = { ...currentInvoice, hotelSnap: activeSettings };
+    lastAutoSavedInvoiceRef.current = JSON.stringify(finalizedInvoice);
     
     setCurrentInvoice(finalizedInvoice);
     setViewMode('view');
@@ -509,6 +746,15 @@ const App: React.FC = () => {
             : [finalizedInvoice, ...prev];
         });
         setSyncStatus('success');
+        if (pendingReservationInvoiceLink && pendingReservationInvoiceLink.invoiceId === finalizedInvoice.id) {
+          const updatedReservations = reservations.map((r) =>
+            r.id === pendingReservationInvoiceLink.reservationId
+              ? { ...r, invoiceId: finalizedInvoice.id, updatedAt: new Date().toISOString() }
+              : r
+          );
+          setPendingReservationInvoiceLink(null);
+          await handleSaveReservations(updatedReservations);
+        }
       } else {
         setSyncStatus('error');
         alert('Gagal menyimpan invoice ke Supabase.');
@@ -622,6 +868,7 @@ const App: React.FC = () => {
   };
 
   const createNewInvoice = () => {
+    setPendingReservationInvoiceLink(null);
     const id = Math.random().toString(36).substr(2, 9);
     const lastCashier = invoices.length > 0 ? invoices[0].cashierName : '';
     const currentYear = new Date().getFullYear();
@@ -642,6 +889,91 @@ const App: React.FC = () => {
       items: [{ id: '1', date: today, description: '', quantity: 1, nights: 1, unitPrice: 0, total: 0 }],
       payments: [],
       taxRate: 0, discount: 0, status: 'draft', notes: '', remarks: '', hotelSnap: activeSettings,
+      cashierName: lastCashier || ''
+    });
+    setViewMode('create');
+  };
+
+  const handleCreateInvoiceFromReservation = (res: RoomReservation) => {
+    const id = Math.random().toString(36).substr(2, 9);
+    const targetCategory: 'hotel' | 'villa' = res.category || 'hotel';
+    const targetSettings = targetCategory === 'villa' ? villaSettings : hotelSettings;
+    const targetRoomTypes = targetCategory === 'villa' ? VILLA_ROOM_TYPES : ROOM_TYPES;
+    const lastCashier = invoices.length > 0 ? invoices[0].cashierName : '';
+    const currentYear = new Date().getFullYear();
+    const today = new Date().toISOString().split('T')[0];
+    const prefix = `${targetCategory === 'villa' ? 'VIL' : 'INV'}-${currentYear}-`;
+    const sequenceNumbers = invoices
+      .filter(inv => inv.category === targetCategory && inv.invoiceNumber.startsWith(prefix))
+      .map(inv => parseInt(inv.invoiceNumber.split('-').pop() || '0', 10));
+    const nextSequence = (sequenceNumbers.length > 0 ? Math.max(...sequenceNumbers) : 0) + 1;
+
+    let nights = 1;
+    if (res.checkIn && res.checkOut) {
+      const [y1, m1, d1] = res.checkIn.split('-').map(Number);
+      const [y2, m2, d2] = res.checkOut.split('-').map(Number);
+      if (y1 && m1 && d1 && y2 && m2 && d2) {
+        const dt1 = new Date(y1, m1 - 1, d1);
+        const dt2 = new Date(y2, m2 - 1, d2);
+        const diff = Math.round((dt2.getTime() - dt1.getTime()) / (1000 * 60 * 60 * 24));
+        if (!isNaN(diff) && diff > 0) nights = diff;
+      }
+    }
+
+    const rate = res.nightlyRate || 0;
+    const resolvedRoomType = res.roomType || targetRoomTypes[0];
+
+    setActiveCategory(targetCategory);
+    setPendingReservationInvoiceLink({ reservationId: res.id, invoiceId: id });
+    setCurrentInvoice({
+      id,
+      category: targetCategory,
+      invoiceNumber: `${prefix}${nextSequence.toString().padStart(4, '0')}`,
+      date: today,
+      guest: {
+        name: res.guestName || '',
+        company: '',
+        email: res.guestEmail || '',
+        phone: res.guestPhone || '',
+        address: ''
+      },
+      stay: {
+        roomNumber: res.roomNumber || '',
+        roomType: resolvedRoomType,
+        guestType: res.guestType || GUEST_TYPES[0],
+        checkIn: res.checkIn || today,
+        checkOut: res.checkOut || today,
+        guestsCount: res.guestsCount || 1
+      },
+      items: [
+        {
+          id: '1',
+          date: res.checkIn || today,
+          description: `Sewa Kamar ${res.roomNumber} (${resolvedRoomType})`,
+          quantity: 1,
+          nights,
+          unitPrice: rate,
+          total: nights * rate
+        }
+      ],
+      payments:
+        res.depositAmount && res.depositAmount > 0
+          ? [
+              {
+                id: 'dp-1',
+                date: today,
+                description: 'Deposit Reservasi',
+                method: 'Transfer',
+                amount: res.depositAmount
+              }
+            ]
+          : [],
+      taxRate: 0,
+      discount: 0,
+      status: 'draft',
+      notes: res.notes || '',
+      remarks: '',
+      hotelSnap: targetSettings,
       cashierName: lastCashier || ''
     });
     setViewMode('create');
@@ -713,6 +1045,11 @@ const App: React.FC = () => {
     return <SubscriptionBlock user={userProfile} onLogout={handleLogout} />;
   }
   // ----------------------------------------------------------------------
+
+  const isAdminAccount =
+    isSuperAdmin ||
+    userProfile?.role === 'admin' ||
+    userProfile?.role === 'super-admin';
 
   const isCurrentUserPaymentUnpaid =
     !!userProfile &&
@@ -796,6 +1133,22 @@ const App: React.FC = () => {
                 {syncStatus}
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={() => setViewMode('reservations')}
+              className={`px-3 py-2 rounded-xl text-xs lg:text-sm font-bold border transition-all flex items-center gap-1.5 ${
+                viewMode === 'reservations'
+                  ? 'bg-indigo-50 border-indigo-300 text-indigo-700 shadow-sm'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-indigo-200 hover:text-indigo-600'
+              }`}
+              title="Kalender Reservasi & Ketersediaan Kamar 1 Bulan"
+            >
+              <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+              </svg>
+              <span className="hidden md:inline">Kalender</span>
+            </button>
 
             <button onClick={createNewInvoice} className="bg-indigo-600 text-white px-3 lg:px-4 py-2 rounded-xl text-xs lg:text-sm font-bold shadow-md hover:bg-indigo-700 active:scale-95 transition-all flex items-center gap-1.5">
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" /></svg>
@@ -1091,6 +1444,37 @@ const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  setViewMode('reservations');
+                  setIsSidebarOpen(false);
+                }}
+                className={`w-full flex items-center justify-between gap-2 px-3.5 py-3 rounded-xl text-xs font-bold transition-all ${
+                  viewMode === 'reservations'
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                  </svg>
+                  <span className="truncate">Kalender &amp; Reservasi</span>
+                </span>
+                {(reservations || []).filter((r) => r.status === 'reserved' || r.status === 'checked_in').length > 0 && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[9px] font-black shrink-0 ${
+                      viewMode === 'reservations'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-indigo-100 text-indigo-700'
+                    }`}
+                  >
+                    {(reservations || []).filter((r) => r.status === 'reserved' || r.status === 'checked_in').length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setViewMode('statistics');
                   setIsSidebarOpen(false);
                 }}
@@ -1105,6 +1489,39 @@ const App: React.FC = () => {
                 </svg>
                 <span>Statistik Data Hotel</span>
               </button>
+
+              {!isAdminAccount && userProfile && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode('payment');
+                    setIsSidebarOpen(false);
+                  }}
+                  className={`w-full flex items-center justify-between gap-2 px-3.5 py-3 rounded-xl text-xs font-bold transition-all ${
+                    viewMode === 'payment'
+                      ? 'bg-indigo-600 text-white shadow-md'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <span className="flex items-center gap-3 min-w-0">
+                    <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" />
+                    </svg>
+                    <span>Pembayaran</span>
+                  </span>
+                  {isCurrentUserPaymentUnpaid && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase shrink-0 ${
+                        viewMode === 'payment'
+                          ? 'bg-white text-rose-600'
+                          : 'bg-rose-100 text-rose-700'
+                      }`}
+                    >
+                      Belum Lunas
+                    </span>
+                  )}
+                </button>
+              )}
 
               {isSuperAdmin && (
                 <button
@@ -1196,6 +1613,8 @@ const App: React.FC = () => {
                   loadCloudSettings('hotel', true);
                   loadCloudSettings('villa', true);
                   loadCloudBanners(true);
+                  loadCloudRooms(true);
+                  loadCloudReservations(true);
                   loadUnpaidAccountsSummary(true);
                   syncFromCloud(true);
                 }}
@@ -1661,6 +2080,37 @@ const App: React.FC = () => {
                 setViewMode('view');
               }}
               onRefresh={() => syncFromCloud(true)}
+            />
+          </div>
+        )}
+
+        {viewMode === 'payment' && userProfile && (
+          <div className="flex-1 overflow-y-auto p-4 lg:p-6 animate-fade-in print:overflow-visible print:p-0 print:bg-white">
+            <PaymentBillingPage
+              profile={userProfile}
+              hotelSettings={hotelSettings}
+              invoiceStats={dashboardInvoiceStats}
+              onBack={() => setViewMode('list')}
+            />
+          </div>
+        )}
+
+        {viewMode === 'reservations' && (
+          <div className="flex-1 overflow-y-auto p-4 lg:p-6 animate-fade-in">
+            <RoomCalendarReservationPage
+              activeCategory={activeCategory}
+              rooms={rooms}
+              reservations={reservations}
+              invoices={invoices}
+              onSaveRooms={handleSaveRooms}
+              onSaveReservations={handleSaveReservations}
+              onCreateInvoiceFromReservation={handleCreateInvoiceFromReservation}
+              onOpenInvoice={(inv) => {
+                setActiveCategory(inv.category || 'hotel');
+                setCurrentInvoice(inv);
+                setViewMode('view');
+              }}
+              onBack={() => setViewMode('list')}
             />
           </div>
         )}

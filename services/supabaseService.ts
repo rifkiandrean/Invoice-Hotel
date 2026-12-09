@@ -1,4 +1,4 @@
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { createClient, SupabaseClient, RealtimeChannel } from '@supabase/supabase-js';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
@@ -8,7 +8,7 @@ import {
   onAuthStateChanged,
   User
 } from 'firebase/auth';
-import { Invoice, HotelSettings, UserProfile, UserRole, BannerSlide } from '../types';
+import { Invoice, HotelSettings, UserProfile, UserRole, BannerSlide, RoomUnit, RoomReservation } from '../types';
 import { HOTEL_INFO } from '../constants';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -53,6 +53,8 @@ const CACHE_KEYS = {
   profilePrefix: 'hotelflow_supabase_cache_profile_v1_',
   settingsPrefix: 'hotelflow_supabase_cache_settings_v1_',
   banners: 'hotelflow_supabase_cache_banners_v1',
+  rooms: 'hotelflow_supabase_cache_rooms_v1',
+  reservations: 'hotelflow_supabase_cache_reservations_v1',
   userMeta: 'hotelflow_supabase_cache_user_meta_v1'
 };
 
@@ -67,6 +69,8 @@ const READ_TTL_MS = 60 * 1000;
 const NETWORK_COOLDOWN_MS = 60 * 1000;
 const USER_META_SETTINGS_ID = 'user_profiles_meta';
 const DASHBOARD_BANNERS_SETTINGS_ID = 'dashboard_banners';
+const ROOMS_INVENTORY_SETTINGS_ID = 'hotel_rooms_inventory';
+const RESERVATIONS_SETTINGS_ID = 'hotel_reservations';
 
 export const SUPABASE_SETUP_SQL = `CREATE TABLE IF NOT EXISTS public.akun (
   id TEXT PRIMARY KEY,
@@ -110,11 +114,31 @@ DROP POLICY IF EXISTS "Allow app access settings" ON public.settings;
 CREATE POLICY "Allow app access settings" ON public.settings FOR ALL USING (true) WITH CHECK (true);
 
 DROP POLICY IF EXISTS "Allow app access invoices" ON public.invoices;
-CREATE POLICY "Allow app access invoices" ON public.invoices FOR ALL USING (true) WITH CHECK (true);`;
+CREATE POLICY "Allow app access invoices" ON public.invoices FOR ALL USING (true) WITH CHECK (true);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    BEGIN
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.akun;
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+    BEGIN
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.settings;
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+    BEGIN
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.invoices;
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+  END IF;
+END $$;`;
 
 let memoryInvoices: { data: Invoice[]; fetchedAt: number } | null = null;
 let memoryProfiles: { data: UserProfile[]; fetchedAt: number } | null = null;
 let memoryBanners: { data: BannerSlide[]; fetchedAt: number } | null = null;
+let memoryRooms: { data: RoomUnit[]; fetchedAt: number } | null = null;
+let memoryReservations: { data: RoomReservation[]; fetchedAt: number } | null = null;
 const memorySettings = new Map<string, { data: HotelSettings; fetchedAt: number }>();
 const memoryUserProfiles = new Map<string, { data: UserProfile; fetchedAt: number }>();
 
@@ -124,6 +148,175 @@ let inFlightProfiles: Promise<UserProfile[]> | null = null;
 let lastNetworkFailureAt = 0;
 let networkNoticeSent = false;
 const dbErrorListeners = new Set<(message: string) => void>();
+
+export type RealtimeSyncTopic =
+  | 'invoices'
+  | 'hotel_settings'
+  | 'villa_settings'
+  | 'banners'
+  | 'rooms'
+  | 'reservations'
+  | 'profiles';
+
+export interface SupabaseRealtimeCallbacks {
+  onInvoicesChanged: () => void;
+  onSettingsChanged: (category: 'hotel' | 'villa') => void;
+  onBannersChanged: () => void;
+  onRoomsChanged: () => void;
+  onReservationsChanged: () => void;
+  onProfilesChanged: () => void;
+}
+
+const REALTIME_CLIENT_ID = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+const lastLocalWriteAt: Partial<Record<RealtimeSyncTopic, number>> = {};
+let activeRealtimeChannel: RealtimeChannel | null = null;
+let isRealtimeSubscribed = false;
+
+const markLocalWrite = (topic: RealtimeSyncTopic) => {
+  lastLocalWriteAt[topic] = Date.now();
+};
+
+const isRecentLocalWrite = (topic: RealtimeSyncTopic, windowMs = 2500): boolean => {
+  const ts = lastLocalWriteAt[topic];
+  return typeof ts === 'number' && Date.now() - ts < windowMs;
+};
+
+const broadcastRealtimeSync = (topic: RealtimeSyncTopic) => {
+  markLocalWrite(topic);
+  if (!activeRealtimeChannel || !isRealtimeSubscribed) return;
+  try {
+    void activeRealtimeChannel.send({
+      type: 'broadcast',
+      event: 'entity_sync',
+      payload: {
+        topic,
+        clientId: REALTIME_CLIENT_ID,
+        ts: Date.now()
+      }
+    });
+  } catch {
+    // Abaikan jika kanal sedang reconnect
+  }
+};
+
+const invalidateMemoryByTopic = (topic: RealtimeSyncTopic) => {
+  switch (topic) {
+    case 'invoices':
+      memoryInvoices = null;
+      break;
+    case 'hotel_settings':
+      memorySettings.delete('hotel_profile');
+      break;
+    case 'villa_settings':
+      memorySettings.delete('villa_profile');
+      break;
+    case 'banners':
+      memoryBanners = null;
+      break;
+    case 'rooms':
+      memoryRooms = null;
+      break;
+    case 'reservations':
+      memoryReservations = null;
+      break;
+    case 'profiles':
+      memoryProfiles = null;
+      memoryUserProfiles.clear();
+      break;
+  }
+};
+
+export const subscribeToSupabaseRealtime = (
+  callbacks: SupabaseRealtimeCallbacks
+): (() => void) => {
+  if (activeRealtimeChannel) {
+    try {
+      void supabase.removeChannel(activeRealtimeChannel);
+    } catch {
+      // Abaikan
+    }
+    activeRealtimeChannel = null;
+    isRealtimeSubscribed = false;
+  }
+
+  const dispatchTopic = (topic: RealtimeSyncTopic, checkLocalWindow: boolean) => {
+    if (checkLocalWindow && isRecentLocalWrite(topic)) return;
+    invalidateMemoryByTopic(topic);
+    switch (topic) {
+      case 'invoices':
+        callbacks.onInvoicesChanged();
+        break;
+      case 'hotel_settings':
+        callbacks.onSettingsChanged('hotel');
+        break;
+      case 'villa_settings':
+        callbacks.onSettingsChanged('villa');
+        break;
+      case 'banners':
+        callbacks.onBannersChanged();
+        break;
+      case 'rooms':
+        callbacks.onRoomsChanged();
+        break;
+      case 'reservations':
+        callbacks.onReservationsChanged();
+        break;
+      case 'profiles':
+        callbacks.onProfilesChanged();
+        break;
+    }
+  };
+
+  const channel = supabase
+    .channel('hotelflow-realtime-sync', {
+      config: { broadcast: { self: false } }
+    })
+    .on('broadcast', { event: 'entity_sync' }, ({ payload }) => {
+      if (!payload || payload.clientId === REALTIME_CLIENT_ID) return;
+      const topic = payload.topic as RealtimeSyncTopic | undefined;
+      if (topic) dispatchTopic(topic, false);
+    })
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'invoices' },
+      () => dispatchTopic('invoices', true)
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'settings' },
+      (payload) => {
+        const recordId = String((payload.new as any)?.id || (payload.old as any)?.id || '');
+        if (recordId === 'hotel_profile') dispatchTopic('hotel_settings', true);
+        else if (recordId === 'villa_profile') dispatchTopic('villa_settings', true);
+        else if (recordId === DASHBOARD_BANNERS_SETTINGS_ID) dispatchTopic('banners', true);
+        else if (recordId === ROOMS_INVENTORY_SETTINGS_ID) dispatchTopic('rooms', true);
+        else if (recordId === RESERVATIONS_SETTINGS_ID) dispatchTopic('reservations', true);
+        else if (recordId === USER_META_SETTINGS_ID) dispatchTopic('profiles', true);
+      }
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'akun' },
+      () => dispatchTopic('profiles', true)
+    )
+    .subscribe((status) => {
+      isRealtimeSubscribed = status === 'SUBSCRIBED';
+    });
+
+  activeRealtimeChannel = channel;
+
+  return () => {
+    isRealtimeSubscribed = false;
+    if (activeRealtimeChannel === channel) {
+      activeRealtimeChannel = null;
+    }
+    try {
+      void supabase.removeChannel(channel);
+    } catch {
+      // Abaikan saat unmount
+    }
+  };
+};
 
 export const onDatabaseError = (callback: (message: string) => void) => {
   dbErrorListeners.add(callback);
@@ -157,6 +350,8 @@ export const resetSupabaseCooldown = () => {
   memoryInvoices = null;
   memoryProfiles = null;
   memoryBanners = null;
+  memoryRooms = null;
+  memoryReservations = null;
   memorySettings.clear();
   memoryUserProfiles.clear();
 };
@@ -417,6 +612,8 @@ export const signOut = async () => {
   memoryInvoices = null;
   memoryProfiles = null;
   memoryBanners = null;
+  memoryRooms = null;
+  memoryReservations = null;
   memorySettings.clear();
   memoryUserProfiles.clear();
   return await firebaseSignOut(auth);
@@ -548,6 +745,7 @@ export const upsertProfile = async (profile: UserProfile) => {
           [fullPayload.email]: fullPayload
         });
         updateLocalProfileCaches(merged, profile.id);
+        broadcastRealtimeSync('profiles');
         return { data: merged, error: null };
       }
 
@@ -699,6 +897,7 @@ export const deleteProfile = async (userId: string, email?: string): Promise<boo
       throw error;
     }
     markSupabaseSuccess();
+    broadcastRealtimeSync('profiles');
     return true;
   } catch (err) {
     handleSupabaseFailure('deleteProfile Error', err);
@@ -1027,6 +1226,7 @@ export const saveSettingsToSupabaseWithStatus = async (
     markSupabaseSuccess();
     memorySettings.set(profileId, { data: cleanSettings, fetchedAt: Date.now() });
     writeLocalCache(`${CACHE_KEYS.settingsPrefix}${profileId}`, cleanSettings);
+    broadcastRealtimeSync(category === 'villa' ? 'villa_settings' : 'hotel_settings');
     return { success: true, savedLocally: true };
   } catch (err) {
     handleSupabaseFailure('Save Settings (Supabase) Error', err);
@@ -1155,9 +1355,213 @@ export const saveDashboardBannersToSupabaseWithStatus = async (
     markSupabaseSuccess();
     memoryBanners = { data: normalized, fetchedAt: Date.now() };
     writeLocalCache(CACHE_KEYS.banners, normalized);
+    broadcastRealtimeSync('banners');
     return { success: true, savedLocally: true };
   } catch (err) {
     handleSupabaseFailure('Save Dashboard Banners (Supabase) Error', err);
+    return {
+      success: false,
+      savedLocally: true,
+      missingTable: isMissingSchemaError(err),
+      error: formatSettingsSaveError(err)
+    };
+  }
+};
+
+// --- Room Inventory & Reservations Functions (Tabel `settings` Supabase + Fallback Lokal) ---
+const upsertSettingsRecordWithFallback = async (
+  recordId: string,
+  payload: Record<string, unknown>,
+  nowIso: string
+) => {
+  let { error } = await supabase
+    .from('settings')
+    .upsert(
+      {
+        id: recordId,
+        data: payload,
+        updated_at: nowIso
+      },
+      { onConflict: 'id' }
+    )
+    .select('id')
+    .maybeSingle();
+
+  if (
+    error &&
+    (String(error.message || '').includes("Could not find the 'updated_at' column") ||
+      String(error.message || '').includes('column "updated_at"'))
+  ) {
+    const retry = await supabase
+      .from('settings')
+      .upsert(
+        {
+          id: recordId,
+          data: payload
+        },
+        { onConflict: 'id' }
+      )
+      .select('id')
+      .maybeSingle();
+    error = retry.error;
+  }
+
+  if (error) throw error;
+};
+
+export const fetchRoomsFromSupabase = async (forceRefresh = false): Promise<RoomUnit[] | null> => {
+  if (!forceRefresh && memoryRooms && Date.now() - memoryRooms.fetchedAt < READ_TTL_MS) {
+    return Array.isArray(memoryRooms.data) ? memoryRooms.data : null;
+  }
+
+  const rawCachedRooms =
+    memoryRooms?.data ||
+    readLocalCache<RoomUnit[]>(CACHE_KEYS.rooms);
+  const localCached = Array.isArray(rawCachedRooms) && rawCachedRooms.length > 0 ? rawCachedRooms : null;
+
+  if (!forceRefresh && isWithinNetworkCooldown()) {
+    return localCached;
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('settings')
+      .select('data')
+      .eq('id', ROOMS_INVENTORY_SETTINGS_ID)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    markSupabaseSuccess();
+    const rawRooms = Array.isArray(data?.data) ? data?.data : (data?.data as any)?.rooms;
+    if (Array.isArray(rawRooms) && rawRooms.length > 0) {
+      const normalized: RoomUnit[] = rawRooms.map((r: any, idx: number) => ({
+        id: String(r.id || `room-${idx + 1}`),
+        category: r.category === 'villa' ? 'villa' : 'hotel',
+        roomNumber: String(r.roomNumber || ''),
+        roomType: String(r.roomType || 'Standar'),
+        defaultRate: Number(r.defaultRate) || 0,
+        status: r.status === 'maintenance' ? 'maintenance' : 'available',
+        notes: r.notes ? String(r.notes) : ''
+      }));
+      memoryRooms = { data: normalized, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.rooms, normalized);
+      return normalized;
+    }
+
+    return localCached;
+  } catch (err) {
+    handleSupabaseFailure('Fetch Rooms (Supabase) Error', err);
+    return localCached;
+  }
+};
+
+export const saveRoomsToSupabaseWithStatus = async (
+  rooms: RoomUnit[]
+): Promise<SaveSettingsResult> => {
+  const nowIso = new Date().toISOString();
+  const safeRooms = Array.isArray(rooms) ? rooms : [];
+  memoryRooms = { data: safeRooms, fetchedAt: Date.now() };
+  writeLocalCache(CACHE_KEYS.rooms, safeRooms);
+
+  try {
+    await upsertSettingsRecordWithFallback(
+      ROOMS_INVENTORY_SETTINGS_ID,
+      { rooms: safeRooms, updated_at: nowIso },
+      nowIso
+    );
+    markSupabaseSuccess();
+    broadcastRealtimeSync('rooms');
+    return { success: true, savedLocally: true };
+  } catch (err) {
+    handleSupabaseFailure('Save Rooms (Supabase) Error', err);
+    return {
+      success: false,
+      savedLocally: true,
+      missingTable: isMissingSchemaError(err),
+      error: formatSettingsSaveError(err)
+    };
+  }
+};
+
+export const fetchReservationsFromSupabase = async (
+  forceRefresh = false
+): Promise<RoomReservation[]> => {
+  if (!forceRefresh && memoryReservations && Date.now() - memoryReservations.fetchedAt < READ_TTL_MS) {
+    return Array.isArray(memoryReservations.data) ? memoryReservations.data : [];
+  }
+
+  const rawCached =
+    memoryReservations?.data ||
+    readLocalCache<RoomReservation[]>(CACHE_KEYS.reservations);
+  const localCached = Array.isArray(rawCached) ? rawCached : [];
+
+  if (!forceRefresh && isWithinNetworkCooldown()) {
+    return localCached;
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('settings')
+      .select('data')
+      .eq('id', RESERVATIONS_SETTINGS_ID)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    markSupabaseSuccess();
+    const rawRes = Array.isArray(data?.data) ? data?.data : (data?.data as any)?.reservations;
+    if (Array.isArray(rawRes)) {
+      const normalized: RoomReservation[] = rawRes.map((r: any, idx: number) => ({
+        id: String(r.id || `res-${idx + 1}`),
+        category: r.category === 'villa' ? 'villa' : 'hotel',
+        roomId: String(r.roomId || ''),
+        roomNumber: String(r.roomNumber || ''),
+        roomType: String(r.roomType || 'Standar'),
+        guestName: String(r.guestName || ''),
+        guestPhone: r.guestPhone ? String(r.guestPhone) : '',
+        guestEmail: r.guestEmail ? String(r.guestEmail) : '',
+        guestType: r.guestType ? String(r.guestType) : 'FIT',
+        guestsCount: Number(r.guestsCount) || 1,
+        checkIn: String(r.checkIn || ''),
+        checkOut: String(r.checkOut || ''),
+        status: r.status || 'reserved',
+        nightlyRate: Number(r.nightlyRate) || 0,
+        depositAmount: Number(r.depositAmount) || 0,
+        notes: r.notes ? String(r.notes) : '',
+        invoiceId: r.invoiceId ? String(r.invoiceId) : undefined,
+        updatedAt: r.updatedAt ? String(r.updatedAt) : undefined
+      }));
+      memoryReservations = { data: normalized, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.reservations, normalized);
+      return normalized;
+    }
+
+    return localCached;
+  } catch (err) {
+    handleSupabaseFailure('Fetch Reservations (Supabase) Error', err);
+    return localCached;
+  }
+};
+
+export const saveReservationsToSupabaseWithStatus = async (
+  reservations: RoomReservation[]
+): Promise<SaveSettingsResult> => {
+  const nowIso = new Date().toISOString();
+  memoryReservations = { data: reservations, fetchedAt: Date.now() };
+  writeLocalCache(CACHE_KEYS.reservations, reservations);
+
+  try {
+    await upsertSettingsRecordWithFallback(
+      RESERVATIONS_SETTINGS_ID,
+      { reservations, updated_at: nowIso },
+      nowIso
+    );
+    markSupabaseSuccess();
+    broadcastRealtimeSync('reservations');
+    return { success: true, savedLocally: true };
+  } catch (err) {
+    handleSupabaseFailure('Save Reservations (Supabase) Error', err);
     return {
       success: false,
       savedLocally: true,
@@ -1251,6 +1655,7 @@ export const upsertInvoiceToSupabase = async (invoice: Invoice): Promise<boolean
 
     if (error) throw error;
     markSupabaseSuccess();
+    broadcastRealtimeSync('invoices');
     return true;
   } catch (err) {
     handleSupabaseFailure('Upsert Invoice (Supabase) Error', err);
@@ -1315,6 +1720,9 @@ export const batchUpsertInvoicesToSupabase = async (
     }
   }
 
+  if (successCount > 0) {
+    broadcastRealtimeSync('invoices');
+  }
   return { successCount, failedCount, quotaExceeded: false };
 };
 
@@ -1331,6 +1739,7 @@ export const deleteInvoiceFromSupabase = async (invoiceId: string): Promise<bool
     const { error } = await supabase.from('invoices').delete().eq('id', invoiceId);
     if (error) throw error;
     markSupabaseSuccess();
+    broadcastRealtimeSync('invoices');
     return true;
   } catch (err) {
     handleSupabaseFailure('Delete Invoice (Supabase) Error', err);

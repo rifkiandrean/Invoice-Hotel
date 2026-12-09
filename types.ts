@@ -92,4 +92,39 @@ export interface Invoice {
   cashierName?: string;
 }
 
-export type ViewMode = 'list' | 'create' | 'view' | 'settings' | 'statistics';
+export type ViewMode = 'list' | 'create' | 'view' | 'settings' | 'statistics' | 'payment' | 'reservations';
+
+export type RoomAvailabilityStatus = 'available' | 'maintenance';
+
+export interface RoomUnit {
+  id: string;
+  category: 'hotel' | 'villa';
+  roomNumber: string;
+  roomType: string;
+  defaultRate: number;
+  status: RoomAvailabilityStatus;
+  notes?: string;
+}
+
+export type ReservationStatus = 'reserved' | 'checked_in' | 'checked_out' | 'cancelled' | 'blocked';
+
+export interface RoomReservation {
+  id: string;
+  category: 'hotel' | 'villa';
+  roomId: string;
+  roomNumber: string;
+  roomType: string;
+  guestName: string;
+  guestPhone?: string;
+  guestEmail?: string;
+  guestType?: string;
+  guestsCount: number;
+  checkIn: string;
+  checkOut: string;
+  status: ReservationStatus;
+  nightlyRate: number;
+  depositAmount?: number;
+  notes?: string;
+  invoiceId?: string;
+  updatedAt?: string;
+}

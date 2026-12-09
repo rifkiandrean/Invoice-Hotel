@@ -1,6 +1,6 @@
 
 import React from 'react';
-import { BannerSlide } from './types';
+import { BannerSlide, RoomUnit } from './types';
 
 export const HOTEL_INFO = {
   name: 'BLUE ORCHID FAMILY HOTEL',
@@ -160,4 +160,22 @@ export const DEFAULT_DASHBOARD_BANNERS: BannerSlide[] = [
     gradient: 'bg-gradient-to-r from-rose-500 to-orange-500',
     icon: '🤖'
   }
+];
+
+export const DEFAULT_ROOMS: RoomUnit[] = [
+  { id: 'h-101', category: 'hotel', roomNumber: '101', roomType: 'Standar', defaultRate: 350000, status: 'available' },
+  { id: 'h-102', category: 'hotel', roomNumber: '102', roomType: 'Standar', defaultRate: 350000, status: 'available' },
+  { id: 'h-103', category: 'hotel', roomNumber: '103', roomType: 'Deluxe', defaultRate: 450000, status: 'available' },
+  { id: 'h-201', category: 'hotel', roomNumber: '201', roomType: 'Deluxe', defaultRate: 450000, status: 'available' },
+  { id: 'h-202', category: 'hotel', roomNumber: '202', roomType: 'Suite', defaultRate: 650000, status: 'available' },
+  { id: 'h-203', category: 'hotel', roomNumber: '203', roomType: 'Junior Suite', defaultRate: 550000, status: 'available' },
+  { id: 'h-301', category: 'hotel', roomNumber: '301', roomType: 'President', defaultRate: 850000, status: 'available' },
+  { id: 'h-c1', category: 'hotel', roomNumber: 'C1', roomType: 'Cottage', defaultRate: 750000, status: 'available' },
+  { id: 'v-gz1', category: 'villa', roomNumber: 'Gazebo 1', roomType: 'Gazebo 1', defaultRate: 750000, status: 'available' },
+  { id: 'v-gz2', category: 'villa', roomNumber: 'Gazebo 2', roomType: 'Gazebo 2', defaultRate: 750000, status: 'available' },
+  { id: 'v-bng', category: 'villa', roomNumber: 'Bungalow', roomType: 'Bungalow', defaultRate: 1200000, status: 'available' },
+  { id: 'v-mz1', category: 'villa', roomNumber: 'Mezanine 1', roomType: 'Mezanine 1', defaultRate: 950000, status: 'available' },
+  { id: 'v-sv', category: 'villa', roomNumber: 'Suite Villa', roomType: 'Suite Villa', defaultRate: 1500000, status: 'available' },
+  { id: 'v-fl1', category: 'villa', roomNumber: 'Family Lt. 1', roomType: 'Family Lantai 1', defaultRate: 1350000, status: 'available' },
+  { id: 'v-gd', category: 'villa', roomNumber: 'Garden Villa', roomType: 'Garden Villa', defaultRate: 1100000, status: 'available' }
 ];
