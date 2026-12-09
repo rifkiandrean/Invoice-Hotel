@@ -372,7 +372,15 @@ const App: React.FC = () => {
     if (!session) return;
     try {
       const cloudRooms = await fetchRoomsFromSupabase(forceRefresh);
-      if (Array.isArray(cloudRooms) && cloudRooms.length > 0) {
+      const wasInitialized = (() => {
+        try {
+          return localStorage.getItem('hotelflow_rooms_initialized_v1') === '1';
+        } catch {
+          return false;
+        }
+      })();
+
+      if (Array.isArray(cloudRooms) && (cloudRooms.length > 0 || hasAutoSeededRoomsRef.current || wasInitialized)) {
         setRooms(cloudRooms);
         hasAutoSeededRoomsRef.current = true;
       } else if (!hasAutoSeededRoomsRef.current) {
@@ -696,6 +704,7 @@ const App: React.FC = () => {
 
     const res = await upsertRoomToSupabaseWithStatus(room);
     if (res.success) {
+      await loadCloudRooms(true);
       setDbNotice(null);
       setSyncStatus('success');
     } else {
@@ -716,6 +725,7 @@ const App: React.FC = () => {
 
     const res = await deleteRoomFromSupabaseWithStatus(roomId);
     if (res.success) {
+      await loadCloudRooms(true);
       setDbNotice(null);
       setSyncStatus('success');
     } else {
@@ -739,6 +749,7 @@ const App: React.FC = () => {
 
     const res = await saveRoomsOneByOneToSupabaseWithStatus(roomsList, onProgress);
     if (res.success) {
+      await loadCloudRooms(true);
       setDbNotice(null);
       setSyncStatus('success');
     } else {
@@ -2185,6 +2196,7 @@ const App: React.FC = () => {
               onUpsertRoom={handleUpsertRoom}
               onDeleteRoom={handleDeleteRoom}
               onSaveRoomsOneByOne={handleSaveRoomsOneByOne}
+              onRefreshRooms={() => loadCloudRooms(true)}
               onSaveReservations={handleSaveReservations}
               onCreateInvoiceFromReservation={handleCreateInvoiceFromReservation}
               onOpenInvoice={(inv) => {

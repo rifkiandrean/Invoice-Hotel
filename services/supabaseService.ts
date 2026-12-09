@@ -1525,14 +1525,20 @@ export const deleteRoomFromSupabaseWithStatus = async (
     readLocalCache<RoomUnit[]>(CACHE_KEYS.rooms) ||
     [];
   const nextList = existingList.filter((r) => r.id !== roomId);
-  memoryRooms = { data: nextList, fetchedAt: Date.now() };
+  memoryRooms = null;
   writeLocalCache(CACHE_KEYS.rooms, nextList);
+  try {
+    localStorage.setItem('hotelflow_rooms_initialized_v1', '1');
+  } catch {
+    // Abaikan
+  }
 
   try {
     const { error } = await supabase.from('kamar').delete().eq('id', roomId);
     if (error && !isMissingSchemaError(error)) {
       throw error;
     }
+
     // Hapus juga baris cadangan di tabel `settings` bila ada
     const { error: settingsDelErr } = await supabase
       .from('settings')
@@ -1540,6 +1546,33 @@ export const deleteRoomFromSupabaseWithStatus = async (
       .eq('id', `${ROOM_SETTINGS_ROW_PREFIX}${roomId}`);
     if (settingsDelErr && !isMissingSchemaError(settingsDelErr)) {
       throw settingsDelErr;
+    }
+
+    // Pastikan data legacy `hotel_rooms_inventory` tidak memunculkan ulang kamar yang sudah dihapus
+    const { data: legacyData, error: legacyReadErr } = await supabase
+      .from('settings')
+      .select('data')
+      .eq('id', ROOMS_INVENTORY_SETTINGS_ID)
+      .maybeSingle();
+
+    if (!legacyReadErr && legacyData?.data) {
+      const rawLegacy = Array.isArray(legacyData.data)
+        ? legacyData.data
+        : (legacyData.data as any)?.rooms;
+      if (Array.isArray(rawLegacy)) {
+        const filteredLegacy = rawLegacy.filter((r: any) => String(r?.id || '') !== roomId);
+        if (filteredLegacy.length !== rawLegacy.length) {
+          if (filteredLegacy.length === 0) {
+            await supabase.from('settings').delete().eq('id', ROOMS_INVENTORY_SETTINGS_ID);
+          } else {
+            await upsertSettingsRecordWithFallback(
+              ROOMS_INVENTORY_SETTINGS_ID,
+              { rooms: filteredLegacy, updated_at: new Date().toISOString() },
+              new Date().toISOString()
+            );
+          }
+        }
+      }
     }
 
     markSupabaseSuccess();
@@ -1565,6 +1598,11 @@ export const saveRoomsOneByOneToSupabaseWithStatus = async (
   );
   memoryRooms = { data: safeRooms, fetchedAt: Date.now() };
   writeLocalCache(CACHE_KEYS.rooms, safeRooms);
+  try {
+    localStorage.setItem('hotelflow_rooms_initialized_v1', '1');
+  } catch {
+    // Abaikan
+  }
 
   const nowIso = new Date().toISOString();
   try {
@@ -1594,7 +1632,7 @@ export const fetchRoomsFromSupabase = async (forceRefresh = false): Promise<Room
   const rawCachedRooms =
     memoryRooms?.data ||
     readLocalCache<RoomUnit[]>(CACHE_KEYS.rooms);
-  const localCached = Array.isArray(rawCachedRooms) && rawCachedRooms.length > 0 ? rawCachedRooms : null;
+  const localCached = Array.isArray(rawCachedRooms) ? rawCachedRooms : null;
 
   if (!forceRefresh && isWithinNetworkCooldown()) {
     return localCached;
@@ -1614,6 +1652,11 @@ export const fetchRoomsFromSupabase = async (forceRefresh = false): Promise<Room
       );
       memoryRooms = { data: normalized, fetchedAt: Date.now() };
       writeLocalCache(CACHE_KEYS.rooms, normalized);
+      try {
+        localStorage.setItem('hotelflow_rooms_initialized_v1', '1');
+      } catch {
+        // Abaikan
+      }
       return normalized;
     }
 
@@ -1668,13 +1711,30 @@ export const fetchRoomsFromSupabase = async (forceRefresh = false): Promise<Room
         for (const rm of normalized) {
           await upsertRoomRowInKamarOrFallback(rm, nowIso);
         }
+        // Bersihkan format lama setelah migrasi agar penghapusan selanjutnya tidak memunculkan data lama
+        await supabase.from('settings').delete().eq('id', ROOMS_INVENTORY_SETTINGS_ID);
         memoryRooms = { data: normalized, fetchedAt: Date.now() };
         writeLocalCache(CACHE_KEYS.rooms, normalized);
         return normalized;
       }
     }
 
-    return localCached;
+    // Jika proyek sudah pernah diinisialisasi namun semua kamar telah dihapus di Supabase, kembalikan []
+    const wasInitialized =
+      (() => {
+        try {
+          return localStorage.getItem('hotelflow_rooms_initialized_v1') === '1';
+        } catch {
+          return false;
+        }
+      })();
+    if (wasInitialized) {
+      memoryRooms = { data: [], fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.rooms, []);
+      return [];
+    }
+
+    return localCached && localCached.length > 0 ? localCached : null;
   } catch (err) {
     handleSupabaseFailure('Fetch Rooms (Supabase) Error', err);
     return localCached;

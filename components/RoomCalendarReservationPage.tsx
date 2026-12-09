@@ -21,6 +21,7 @@ interface Props {
     rooms: RoomUnit[],
     onProgress?: (done: number, total: number) => void
   ) => Promise<SaveSettingsResult>;
+  onRefreshRooms?: () => Promise<void>;
   onSaveReservations: (reservations: RoomReservation[]) => Promise<SaveSettingsResult>;
   onCreateInvoiceFromReservation: (reservation: RoomReservation) => void;
   onOpenInvoice: (invoice: Invoice) => void;
@@ -136,6 +137,7 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
   onUpsertRoom,
   onDeleteRoom,
   onSaveRoomsOneByOne,
+  onRefreshRooms,
   onSaveReservations,
   onCreateInvoiceFromReservation,
   onOpenInvoice,
@@ -190,6 +192,8 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
     notes: '',
   });
   const [isSavingRoom, setIsSavingRoom] = useState(false);
+  const [deletingRoomId, setDeletingRoomId] = useState<string | null>(null);
+  const [isRefreshingRooms, setIsRefreshingRooms] = useState(false);
   const [bulkRoomSyncProgress, setBulkRoomSyncProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Days in selected month
@@ -602,16 +606,45 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
     });
   };
 
+  const handleRefreshRoomsFromCloud = async () => {
+    if (!onRefreshRooms) return;
+    setIsRefreshingRooms(true);
+    try {
+      await onRefreshRooms();
+      setSyncNotice({
+        type: 'success',
+        text: 'Data kamar berhasil diperbarui dari Supabase secara real-time.',
+      });
+    } finally {
+      setIsRefreshingRooms(false);
+    }
+  };
+
   const handleDeleteRoom = async (roomId: string, roomNumber: string) => {
+    if (roomId.startsWith('inv-room-')) {
+      setSyncNotice({
+        type: 'error',
+        text: `Kamar ${roomNumber} berasal otomatis dari data invoice. Untuk menghapusnya dari daftar ini, edit atau hapus data kamar pada invoice terkait.`,
+      });
+      return;
+    }
     if (!confirm(`Hapus kamar "${roomNumber}" dari daftar ketersediaan?`)) return;
-    const res = await onDeleteRoom(roomId);
-    if (editingRoomId === roomId) openAddRoomForm();
-    setSyncNotice({
-      type: res.success ? 'success' : 'error',
-      text: res.success
-        ? `Kamar ${roomNumber} berhasil dihapus dari Supabase.`
-        : res.error || 'Gagal menghapus kamar dari Supabase.',
-    });
+    setDeletingRoomId(roomId);
+    try {
+      const res = await onDeleteRoom(roomId);
+      if (editingRoomId === roomId) openAddRoomForm();
+      if (res.success && onRefreshRooms) {
+        await onRefreshRooms();
+      }
+      setSyncNotice({
+        type: res.success ? 'success' : 'error',
+        text: res.success
+          ? `Kamar ${roomNumber} berhasil dihapus dan data kamar otomatis diperbarui dari Supabase.`
+          : res.error || 'Gagal menghapus kamar dari Supabase.',
+      });
+    } finally {
+      setDeletingRoomId(null);
+    }
   };
 
   const handleSyncAllRoomsOneByOne = async () => {
@@ -713,10 +746,24 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onRefreshRooms && (
+              <button
+                type="button"
+                onClick={handleRefreshRoomsFromCloud}
+                disabled={isRefreshingRooms || isSavingRoom || deletingRoomId !== null}
+                className="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 text-xs font-bold shadow-sm transition-all flex items-center gap-1.5"
+                title="Ambil data kamar terbaru langsung dari Supabase"
+              >
+                <svg className={`w-3.5 h-3.5 ${isRefreshingRooms ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357-2H15" />
+                </svg>
+                <span>{isRefreshingRooms ? 'Memperbarui...' : 'Muat Ulang'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleSyncAllRoomsOneByOne}
-              disabled={isSavingRoom}
+              disabled={isSavingRoom || deletingRoomId !== null}
               className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white text-xs font-bold shadow-sm transition-all flex items-center gap-1.5"
               title="Simpan seluruh daftar kamar satu per satu ke tabel Supabase"
             >
@@ -1041,10 +1088,11 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
                       </button>
                       <button
                         type="button"
+                        disabled={deletingRoomId === r.id}
                         onClick={() => handleDeleteRoom(r.id, r.roomNumber)}
-                        className="text-rose-600 hover:text-rose-800 font-bold"
+                        className="text-rose-600 hover:text-rose-800 disabled:opacity-50 font-bold"
                       >
-                        Hapus
+                        {deletingRoomId === r.id ? 'Menghapus...' : 'Hapus'}
                       </button>
                     </td>
                   </tr>
@@ -1096,6 +1144,7 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
             onClick={() => {
               openAddRoomForm();
               setActiveSubPage('rooms');
+              void onRefreshRooms?.();
             }}
             className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all"
           >
