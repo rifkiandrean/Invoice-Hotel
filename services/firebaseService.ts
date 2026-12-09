@@ -1,6 +1,10 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { 
-  getFirestore, 
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  Firestore,
   doc, 
   getDoc, 
   getDocs, 
@@ -8,7 +12,8 @@ import {
   deleteDoc, 
   collection, 
   query, 
-  orderBy, 
+  orderBy,
+  limit,
   getDocFromServer
 } from 'firebase/firestore';
 import { 
@@ -31,21 +36,105 @@ import { Invoice, HotelSettings, UserProfile, UserRole } from '../types';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+const createFirestoreInstance = (): Firestore => {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager()
+        })
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+};
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 
-// Connection check on boot
+// --- Quota & Cache Helpers ---
+const CACHE_KEYS = {
+  invoices: 'hotelflow_cache_invoices_v1',
+  profiles: 'hotelflow_cache_profiles_v1',
+  profilePrefix: 'hotelflow_cache_profile_v1_',
+  settingsPrefix: 'hotelflow_cache_settings_v1_'
+};
+
+const READ_TTL_MS = 2 * 60 * 1000; // 2 menit deduplikasi otomatis agar tidak membakar kuota read
+
+let memoryInvoices: { data: Invoice[]; fetchedAt: number } | null = null;
+let memoryProfiles: { data: UserProfile[]; fetchedAt: number } | null = null;
+const memorySettings = new Map<string, { data: HotelSettings; fetchedAt: number }>();
+const memoryUserProfiles = new Map<string, { data: UserProfile; fetchedAt: number }>();
+
+let inFlightInvoices: Promise<Invoice[]> | null = null;
+let inFlightProfiles: Promise<UserProfile[]> | null = null;
+let quotaExceededNotified = false;
+const quotaListeners = new Set<(message: string) => void>();
+
+export const FIRESTORE_QUOTA_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+
+export const isQuotaExceededError = (err: unknown): boolean => {
+  const code = (err as any)?.code || '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('RESOURCE_EXHAUSTED')
+  );
+};
+
+const notifyQuotaExceeded = (err: unknown) => {
+  const msg = err instanceof Error ? err.message : String(err || 'Quota limit exceeded.');
+  if (!quotaExceededNotified) {
+    quotaExceededNotified = true;
+    console.warn('Firestore daily read quota exceeded. Switching to local cache until quota resets.', msg);
+  }
+  quotaListeners.forEach((cb) => cb(msg));
+};
+
+export const onFirestoreQuotaExceeded = (callback: (message: string) => void) => {
+  quotaListeners.add(callback);
+  return () => {
+    quotaListeners.delete(callback);
+  };
+};
+
+const readLocalCache = <T>(key: string): T | null => {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeLocalCache = (key: string, value: unknown) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Abaikan jika localStorage penuh
+  }
+};
+
+// Connection check on boot (lewatkan jika offline / kuota terlampaui agar tidak spam error)
 export async function testConnection() {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    if (isQuotaExceededError(error)) {
+      notifyQuotaExceeded(error);
+    } else if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn("Firebase client is currently offline or connecting...");
     }
   }
 }
-testConnection();
 
 // --- Auth Functions ---
 export const signInWithGoogle = async () => {
@@ -57,8 +146,8 @@ export const signInWithGoogle = async () => {
     
     if (user) {
       // Check if profile exists, if not initialize profile
-      const existing = await getCurrentUserProfile(user.uid);
-      if (!existing) {
+      const { profile, quotaExceeded } = await getCurrentUserProfileWithStatus(user.uid);
+      if (!profile && !quotaExceeded) {
         const isMaster = user.email?.toLowerCase() === 'rifkiandrean@gmail.com';
         await upsertProfile({
           id: user.uid,
@@ -104,6 +193,10 @@ export const signUpNewUser = async (email: string, pass: string, role: UserRole)
 };
 
 export const signOut = async () => {
+  memoryInvoices = null;
+  memoryProfiles = null;
+  memorySettings.clear();
+  memoryUserProfiles.clear();
   return await firebaseSignOut(auth);
 };
 
@@ -133,53 +226,120 @@ export const onAuthStateChange = (callback: (session: { user: { id: string; emai
 };
 
 // --- User Profile Functions ---
-export const fetchProfiles = async (): Promise<UserProfile[]> => {
-  try {
-    const usersCol = collection(db, 'users');
-    const snapshot = await getDocs(usersCol);
-    const list: UserProfile[] = [];
-    snapshot.forEach(docSnap => {
-      list.push(docSnap.data() as UserProfile);
-    });
-    return list;
-  } catch (err) {
-    console.error("Fetch Profiles Error:", err);
-    return [];
+export const fetchProfiles = async (forceRefresh = false): Promise<UserProfile[]> => {
+  if (!forceRefresh && memoryProfiles && Date.now() - memoryProfiles.fetchedAt < READ_TTL_MS) {
+    return memoryProfiles.data;
   }
+  if (!forceRefresh && inFlightProfiles) {
+    return inFlightProfiles;
+  }
+
+  inFlightProfiles = (async () => {
+    try {
+      const usersCol = collection(db, 'users');
+      const snapshot = await getDocs(query(usersCol, limit(200)));
+      const list: UserProfile[] = [];
+      snapshot.forEach(docSnap => {
+        list.push(docSnap.data() as UserProfile);
+      });
+      memoryProfiles = { data: list, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.profiles, list);
+      return list;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        notifyQuotaExceeded(err);
+      } else {
+        console.error("Fetch Profiles Error:", err);
+      }
+      const cached = memoryProfiles?.data || readLocalCache<UserProfile[]>(CACHE_KEYS.profiles);
+      return cached || [];
+    } finally {
+      inFlightProfiles = null;
+    }
+  })();
+
+  return inFlightProfiles;
 };
 
 export const upsertProfile = async (profile: UserProfile) => {
+  const payload = {
+    ...profile,
+    updated_at: new Date().toISOString()
+  };
   try {
     const userRef = doc(db, 'users', profile.id);
-    await setDoc(userRef, {
-      ...profile,
-      updated_at: new Date().toISOString()
-    }, { merge: true });
-    return { data: profile, error: null };
+    await setDoc(userRef, payload, { merge: true });
+    memoryUserProfiles.set(profile.id, { data: payload, fetchedAt: Date.now() });
+    writeLocalCache(`${CACHE_KEYS.profilePrefix}${profile.id}`, payload);
+    if (memoryProfiles) {
+      const idx = memoryProfiles.data.findIndex(p => p.id === profile.id);
+      const next = idx >= 0
+        ? memoryProfiles.data.map(p => (p.id === profile.id ? payload : p))
+        : [...memoryProfiles.data, payload];
+      memoryProfiles = { data: next, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.profiles, next);
+    }
+    return { data: payload, error: null };
   } catch (err: any) {
-    console.error("Firestore upsertProfile Error:", err);
+    if (isQuotaExceededError(err)) {
+      notifyQuotaExceeded(err);
+    } else {
+      console.error("Firestore upsertProfile Error:", err);
+    }
     return { data: null, error: err };
   }
 };
 
-export const getCurrentUserProfile = async (userId: string): Promise<UserProfile | null> => {
+export const getCurrentUserProfileWithStatus = async (
+  userId: string,
+  forceRefresh = false
+): Promise<{ profile: UserProfile | null; quotaExceeded: boolean }> => {
+  if (!forceRefresh) {
+    const cachedMem = memoryUserProfiles.get(userId);
+    if (cachedMem && Date.now() - cachedMem.fetchedAt < READ_TTL_MS) {
+      return { profile: cachedMem.data, quotaExceeded: false };
+    }
+  }
+
   try {
     const userRef = doc(db, 'users', userId);
     const snap = await getDoc(userRef);
     if (snap.exists()) {
-      return snap.data() as UserProfile;
+      const data = snap.data() as UserProfile;
+      memoryUserProfiles.set(userId, { data, fetchedAt: Date.now() });
+      writeLocalCache(`${CACHE_KEYS.profilePrefix}${userId}`, data);
+      return { profile: data, quotaExceeded: false };
     }
-    return null;
+    return { profile: null, quotaExceeded: false };
   } catch (err) {
-    console.error("getCurrentUserProfile Error:", err);
-    return null;
+    const quota = isQuotaExceededError(err);
+    if (quota) {
+      notifyQuotaExceeded(err);
+    } else {
+      console.error("getCurrentUserProfile Error:", err);
+    }
+    const cached =
+      memoryUserProfiles.get(userId)?.data ||
+      readLocalCache<UserProfile>(`${CACHE_KEYS.profilePrefix}${userId}`);
+    return { profile: cached || null, quotaExceeded: quota };
   }
+};
+
+export const getCurrentUserProfile = async (userId: string): Promise<UserProfile | null> => {
+  const { profile } = await getCurrentUserProfileWithStatus(userId);
+  return profile;
 };
 
 export const deleteProfile = async (userId: string): Promise<boolean> => {
   try {
     const userRef = doc(db, 'users', userId);
     await deleteDoc(userRef);
+    memoryUserProfiles.delete(userId);
+    if (memoryProfiles) {
+      const next = memoryProfiles.data.filter(p => p.id !== userId);
+      memoryProfiles = { data: next, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.profiles, next);
+    }
     return true;
   } catch (err: any) {
     console.error("deleteProfile Error:", err);
@@ -383,59 +543,73 @@ export const uploadAsset = async (file: File, _settings: HotelSettings, folder: 
 };
 
 // --- Settings Functions ---
-export const fetchSettingsFromFirebase = async (category: string): Promise<HotelSettings | null> => {
+export const fetchSettingsFromFirebase = async (
+  category: string,
+  forceRefresh = false
+): Promise<HotelSettings | null> => {
+  const profileId = category === 'villa' ? 'villa_profile' : 'hotel_profile';
+  const cachedMem = memorySettings.get(profileId);
+  if (!forceRefresh && cachedMem && Date.now() - cachedMem.fetchedAt < READ_TTL_MS) {
+    return cachedMem.data;
+  }
+
   try {
-    const profileId = category === 'villa' ? 'villa_profile' : 'hotel_profile';
     const settingsRef = doc(db, 'settings', profileId);
     const snap = await getDoc(settingsRef);
 
     if (snap.exists()) {
-      return snap.data() as HotelSettings;
+      const data = snap.data() as HotelSettings;
+      memorySettings.set(profileId, { data, fetchedAt: Date.now() });
+      writeLocalCache(`${CACHE_KEYS.settingsPrefix}${profileId}`, data);
+      return data;
     }
-    return null;
+    return readLocalCache<HotelSettings>(`${CACHE_KEYS.settingsPrefix}${profileId}`);
   } catch (err) {
-    console.error("Fetch Settings from Firebase Error:", err);
-    return null;
+    if (isQuotaExceededError(err)) {
+      notifyQuotaExceeded(err);
+    } else {
+      console.error("Fetch Settings from Firebase Error:", err);
+    }
+    return cachedMem?.data || readLocalCache<HotelSettings>(`${CACHE_KEYS.settingsPrefix}${profileId}`);
   }
 };
 
 export const saveSettingsToFirebase = async (category: string, hotelSettings: HotelSettings): Promise<boolean> => {
+  const profileId = category === 'villa' ? 'villa_profile' : 'hotel_profile';
+  const payload = {
+    ...hotelSettings,
+    updated_at: new Date().toISOString()
+  };
   try {
-    const profileId = category === 'villa' ? 'villa_profile' : 'hotel_profile';
     const settingsRef = doc(db, 'settings', profileId);
-    await setDoc(settingsRef, {
-      ...hotelSettings,
-      updated_at: new Date().toISOString()
-    }, { merge: true });
+    await setDoc(settingsRef, payload, { merge: true });
+    memorySettings.set(profileId, { data: hotelSettings, fetchedAt: Date.now() });
+    writeLocalCache(`${CACHE_KEYS.settingsPrefix}${profileId}`, hotelSettings);
     return true;
   } catch (err) {
-    console.error("Save Settings to Firebase Error:", err);
+    if (isQuotaExceededError(err)) {
+      notifyQuotaExceeded(err);
+    } else {
+      console.error("Save Settings to Firebase Error:", err);
+    }
     return false;
   }
 };
 
 // --- Invoices Functions ---
-export const fetchInvoicesFromFirebase = async (): Promise<Invoice[]> => {
-  try {
-    const invoicesCol = collection(db, 'invoices');
-    const q = query(invoicesCol, orderBy('date', 'desc'));
-    const snap = await getDocs(q);
-    const list: Invoice[] = [];
-    snap.forEach(docSnap => {
-      const data = docSnap.data() as Invoice;
-      list.push({
-        ...data,
-        id: docSnap.id,
-        category: data.category || 'hotel'
-      });
-    });
-    return list;
-  } catch (err) {
-    console.error("Fetch Invoices from Firebase Error:", err);
-    // Fallback: simple getDocs without ordering in case index or timestamp issue
+export const fetchInvoicesFromFirebase = async (forceRefresh = false): Promise<Invoice[]> => {
+  if (!forceRefresh && memoryInvoices && Date.now() - memoryInvoices.fetchedAt < READ_TTL_MS) {
+    return memoryInvoices.data;
+  }
+  if (!forceRefresh && inFlightInvoices) {
+    return inFlightInvoices;
+  }
+
+  inFlightInvoices = (async () => {
     try {
       const invoicesCol = collection(db, 'invoices');
-      const snap = await getDocs(invoicesCol);
+      const q = query(invoicesCol, orderBy('date', 'desc'), limit(500));
+      const snap = await getDocs(q);
       const list: Invoice[] = [];
       snap.forEach(docSnap => {
         const data = docSnap.data() as Invoice;
@@ -445,12 +619,52 @@ export const fetchInvoicesFromFirebase = async (): Promise<Invoice[]> => {
           category: data.category || 'hotel'
         });
       });
+      memoryInvoices = { data: list, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.invoices, list);
       return list;
-    } catch (fallbackErr) {
-      console.error("Fetch Invoices Fallback Error:", fallbackErr);
-      return [];
+    } catch (err: any) {
+      if (isQuotaExceededError(err)) {
+        notifyQuotaExceeded(err);
+        const cached = memoryInvoices?.data || readLocalCache<Invoice[]>(CACHE_KEYS.invoices);
+        return cached || [];
+      }
+
+      console.error("Fetch Invoices from Firebase Error:", err);
+      // Fallback hanya jika error bukan kuota / permission (mis. index belum ada)
+      if (err?.code === 'failed-precondition') {
+        try {
+          const invoicesCol = collection(db, 'invoices');
+          const snap = await getDocs(query(invoicesCol, limit(500)));
+          const list: Invoice[] = [];
+          snap.forEach(docSnap => {
+            const data = docSnap.data() as Invoice;
+            list.push({
+              ...data,
+              id: docSnap.id,
+              category: data.category || 'hotel'
+            });
+          });
+          list.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+          memoryInvoices = { data: list, fetchedAt: Date.now() };
+          writeLocalCache(CACHE_KEYS.invoices, list);
+          return list;
+        } catch (fallbackErr) {
+          if (isQuotaExceededError(fallbackErr)) {
+            notifyQuotaExceeded(fallbackErr);
+          } else {
+            console.error("Fetch Invoices Fallback Error:", fallbackErr);
+          }
+        }
+      }
+
+      const cached = memoryInvoices?.data || readLocalCache<Invoice[]>(CACHE_KEYS.invoices);
+      return cached || [];
+    } finally {
+      inFlightInvoices = null;
     }
-  }
+  })();
+
+  return inFlightInvoices;
 };
 
 export const upsertInvoiceToFirebase = async (invoice: Invoice): Promise<boolean> => {
@@ -460,9 +674,22 @@ export const upsertInvoiceToFirebase = async (invoice: Invoice): Promise<boolean
       ...invoice,
       updated_at: new Date().toISOString()
     }, { merge: true });
+
+    if (memoryInvoices) {
+      const idx = memoryInvoices.data.findIndex(inv => inv.id === invoice.id);
+      const next = idx >= 0
+        ? memoryInvoices.data.map(inv => (inv.id === invoice.id ? invoice : inv))
+        : [invoice, ...memoryInvoices.data];
+      memoryInvoices = { data: next, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.invoices, next);
+    }
     return true;
   } catch (err) {
-    console.error("Upsert Invoice to Firebase Error:", err);
+    if (isQuotaExceededError(err)) {
+      notifyQuotaExceeded(err);
+    } else {
+      console.error("Upsert Invoice to Firebase Error:", err);
+    }
     return false;
   }
 };
@@ -471,9 +698,19 @@ export const deleteInvoiceFromFirebase = async (invoiceId: string): Promise<bool
   try {
     const invoiceRef = doc(db, 'invoices', invoiceId);
     await deleteDoc(invoiceRef);
+
+    if (memoryInvoices) {
+      const next = memoryInvoices.data.filter(inv => inv.id !== invoiceId);
+      memoryInvoices = { data: next, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.invoices, next);
+    }
     return true;
   } catch (err) {
-    console.error("Delete Invoice from Firebase Error:", err);
+    if (isQuotaExceededError(err)) {
+      notifyQuotaExceeded(err);
+    } else {
+      console.error("Delete Invoice from Firebase Error:", err);
+    }
     return false;
   }
 };

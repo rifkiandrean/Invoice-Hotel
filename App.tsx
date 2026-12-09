@@ -19,9 +19,11 @@ import {
   fetchSettingsFromFirebase,
   onAuthStateChange,
   signOut,
-  getCurrentUserProfile,
+  getCurrentUserProfileWithStatus,
   upsertProfile,
-  fetchProfiles
+  fetchProfiles,
+  onFirestoreQuotaExceeded,
+  FIRESTORE_QUOTA_UPGRADE_URL
 } from './services/firebaseService';
 import { generatePersonalizedNote } from './services/geminiService';
 
@@ -69,6 +71,7 @@ const App: React.FC = () => {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [currentInvoice, setCurrentInvoice] = useState<Invoice | null>(null);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'success' | 'error'>('idle');
+  const [quotaNotice, setQuotaNotice] = useState<string | null>(null);
   const [isGeneratingNote, setIsGeneratingNote] = useState(false);
   
   const [showPinModal, setShowPinModal] = useState(false);
@@ -146,19 +149,28 @@ const App: React.FC = () => {
     return () => clearInterval(timer);
   }, []);
 
+  // Pantau error kuota harian Firestore agar user mendapat info jelas
+  useEffect(() => {
+    const unsubscribe = onFirestoreQuotaExceeded((msg) => {
+      setQuotaNotice(msg);
+    });
+    return unsubscribe;
+  }, []);
+
   useEffect(() => {
     const { data: { subscription } } = onAuthStateChange(async (newSession) => {
       setSession(newSession);
       if (newSession?.user) {
-        let profile = await getCurrentUserProfile(newSession.user.id);
         const email = newSession.user.email?.toLowerCase();
+        const { profile: initialProfile, quotaExceeded } = await getCurrentUserProfileWithStatus(newSession.user.id);
+        let profile = initialProfile;
         
-        // If not found by UID, check if email was pre-authorized in profiles
-        if (!profile && email) {
+        // Hanya cari ke daftar akun jika profil tidak ditemukan DAN bukan karena kuota habis,
+        // serta lewati untuk akun khusus yang role-nya sudah pasti
+        if (!profile && !quotaExceeded && email && !SUPER_ADMIN_EMAILS.includes(email) && email !== 'hotelpangandaranblueorchid@gmail.com') {
           const allProfiles = await fetchProfiles();
           const matchedByEmail = allProfiles.find(p => p.email.toLowerCase() === email);
           if (matchedByEmail) {
-            // Adopt existing permissions and link with the actual Google UID
             profile = {
               ...matchedByEmail,
               id: newSession.user.id,
@@ -168,8 +180,8 @@ const App: React.FC = () => {
           }
         }
 
-        // Auto-create profile for Super Admin or default hotel account if missing
-        if (!profile && email && SUPER_ADMIN_EMAILS.includes(email)) {
+        // Auto-create profile hanya jika memang belum ada di DB (bukan saat quotaExceeded)
+        if (!profile && !quotaExceeded && email && SUPER_ADMIN_EMAILS.includes(email)) {
           const newSuperProfile: UserProfile = {
             id: newSession.user.id,
             email: newSession.user.email || email,
@@ -182,7 +194,7 @@ const App: React.FC = () => {
           };
           await upsertProfile(newSuperProfile);
           profile = newSuperProfile;
-        } else if (!profile && email === 'hotelpangandaranblueorchid@gmail.com') {
+        } else if (!profile && !quotaExceeded && email === 'hotelpangandaranblueorchid@gmail.com') {
            const newProfile: UserProfile = {
              id: newSession.user.id,
              email: email,
@@ -325,11 +337,11 @@ const App: React.FC = () => {
     }
   }, [session, loadCloudSettings]);
 
-  const syncFromCloud = useCallback(async () => {
+  const syncFromCloud = useCallback(async (forceRefresh = false) => {
     if (!session) return;
     setSyncStatus('syncing');
     try {
-      const cloudInvoices = await fetchInvoicesFromFirebase();
+      const cloudInvoices = await fetchInvoicesFromFirebase(forceRefresh);
       setInvoices(cloudInvoices);
       setSyncStatus('success');
     } catch (error) {
@@ -339,11 +351,12 @@ const App: React.FC = () => {
     }
   }, [session]);
 
+  // Muat daftar invoice saat login/sesi aktif (menggunakan cache agar tidak boros kuota read saat pindah tab/kategori)
   useEffect(() => {
-    if ((viewMode === 'list' || viewMode === 'statistics') && session) {
-      syncFromCloud();
+    if (session) {
+      syncFromCloud(false);
     }
-  }, [viewMode, syncFromCloud, session, activeCategory]);
+  }, [session, syncFromCloud]);
 
   const handleSaveSettings = async (newSettings: HotelSettings, silent = false) => {
     if (session) {
@@ -413,8 +426,13 @@ const App: React.FC = () => {
       setSyncStatus('syncing');
       const success = await upsertInvoiceToFirebase(finalizedInvoice);
       if (success) {
+        setInvoices(prev => {
+          const exists = prev.some(inv => inv.id === finalizedInvoice.id);
+          return exists
+            ? prev.map(inv => (inv.id === finalizedInvoice.id ? finalizedInvoice : inv))
+            : [finalizedInvoice, ...prev];
+        });
         setSyncStatus('success');
-        syncFromCloud();
       } else {
         setSyncStatus('error');
         alert('Gagal menyimpan invoice ke Firebase.');
@@ -1023,6 +1041,40 @@ const App: React.FC = () => {
       </aside>
 
       <main className="flex-1 overflow-hidden flex flex-col relative">
+        {quotaNotice && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0 no-print">
+            <div className="flex items-start sm:items-center gap-2">
+              <span className="text-amber-600 font-black">!</span>
+              <p className="leading-snug">
+                <strong>Kuota Baca Harian Firestore Tercapai:</strong> Data yang tampil menggunakan cache lokal terakhir. Kuota gratis akan otomatis tereset besok, atau cek detail di{' '}
+                <a
+                  href="https://firebase.google.com/pricing#cloud-firestore"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline font-bold text-amber-950 hover:text-indigo-700"
+                >
+                  Spark Plan (Enterprise)
+                </a>{' '}
+                dan{' '}
+                <a
+                  href={FIRESTORE_QUOTA_UPGRADE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline font-bold text-indigo-700 hover:text-indigo-900"
+                >
+                  Firebase Console Database
+                </a>.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setQuotaNotice(null)}
+              className="self-end sm:self-center px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[10px] shrink-0"
+            >
+              Tutup
+            </button>
+          </div>
+        )}
         {viewMode === 'list' && (
           <div className="flex-1 overflow-y-auto p-4 lg:p-6 max-w-[1600px] w-full mx-auto animate-fade-in flex flex-col h-full">
             <div className="flex-1">
@@ -1309,7 +1361,8 @@ const App: React.FC = () => {
             <SettingsPage 
               settings={activeSettings} 
               onSave={handleSaveSettings} 
-              currentUserRole={userProfile?.role} 
+              currentUserRole={userProfile?.role}
+              invoices={invoices}
               onCurrentUserProfileUpdated={(updated) => {
                 if (
                   updated.id === userProfile?.id ||
@@ -1337,7 +1390,7 @@ const App: React.FC = () => {
                 setCurrentInvoice(inv);
                 setViewMode('view');
               }}
-              onRefresh={syncFromCloud}
+              onRefresh={() => syncFromCloud(true)}
             />
           </div>
         )}

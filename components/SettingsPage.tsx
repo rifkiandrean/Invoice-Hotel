@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect } from 'react';
-import { HotelSettings, UserProfile, UserRole } from '../types';
+import { HotelSettings, UserProfile, UserRole, Invoice } from '../types';
 import { 
   uploadAsset, 
   fetchProfiles, 
@@ -19,6 +19,7 @@ interface Props {
   settings: HotelSettings;
   onSave: (settings: HotelSettings, silent?: boolean) => Promise<void> | void;
   currentUserRole?: UserRole;
+  invoices?: Invoice[];
   onCurrentUserProfileUpdated?: (profile: UserProfile) => void;
 }
 
@@ -31,7 +32,7 @@ const LOCKED_ACCOUNTS: Record<string, UserRole> = {
 
 const SESSION_HOUR_PRESETS = [1, 2, 4, 6, 8, 12, 24, 48, 72, 168];
 
-export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRole, onCurrentUserProfileUpdated }) => {
+export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRole, invoices, onCurrentUserProfileUpdated }) => {
   const [activeTab, setActiveTab] = useState<'profile' | 'accounts' | 'backup'>('profile');
   const [formData, setFormData] = React.useState<HotelSettings>(settings);
   const [isUploading, setIsUploading] = useState<string | null>(null);
@@ -71,7 +72,7 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSave, currentUserRol
   const loadInvoiceStats = async () => {
     setIsLoadingStats(true);
     try {
-      const allInvoices = await fetchInvoicesFromFirebase();
+      const allInvoices = invoices && invoices.length > 0 ? invoices : await fetchInvoicesFromFirebase();
       const totalInvoices = allInvoices.length;
       const totalItems = allInvoices.reduce((sum, inv) => sum + (inv.items?.length || 0), 0);
       const hotelInvoices = allInvoices.filter(inv => (inv.category || 'hotel') === 'hotel').length;
