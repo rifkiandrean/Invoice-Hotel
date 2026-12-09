@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect } from 'react';
-import { HotelSettings, UserProfile, UserRole, Invoice } from '../types';
+import { HotelSettings, UserProfile, UserRole, Invoice, BannerSlide } from '../types';
 import { 
   uploadAsset, 
   fetchProfiles, 
@@ -16,18 +16,22 @@ import { parseBackupFile, ParsedBackupResult } from '../services/backupRestoreSe
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { HOTEL_INFO } from '../constants';
+import { HOTEL_INFO, DEFAULT_DASHBOARD_BANNERS, BANNER_GRADIENT_PRESETS } from '../constants';
 import { SubscriptionBillingModal, InvoiceStatsSummary } from './SubscriptionBillingModal';
 
 interface Props {
   category?: 'hotel' | 'villa';
   settings: HotelSettings;
   allHotelSettings?: { hotel: HotelSettings; villa: HotelSettings };
+  dashboardBanners?: BannerSlide[];
   onSave: (settings: HotelSettings, silent?: boolean) => Promise<SaveSettingsResult | void> | void;
+  onSaveBanners?: (slides: BannerSlide[]) => Promise<SaveSettingsResult | void> | void;
   currentUserRole?: UserRole;
   invoices?: Invoice[];
   onCurrentUserProfileUpdated?: (profile: UserProfile) => void;
+  onProfilesChanged?: (profiles: UserProfile[]) => void;
   onInvoicesRestored?: (restoredInvoices: Invoice[]) => void;
+  initialTab?: 'profile' | 'banners' | 'accounts' | 'backup';
 }
 
 // Configuration for Special Accounts
@@ -38,19 +42,34 @@ const LOCKED_ACCOUNTS: Record<string, UserRole> = {
 };
 
 const SESSION_HOUR_PRESETS = [1, 2, 4, 6, 8, 12, 24, 48, 72, 168];
+const BANNER_ICON_PRESETS = ['🏨', '✨', '🤖', '🌴', '💎', '📢', '🎉', '💳'];
 
 export const SettingsPage: React.FC<Props> = ({
   category = 'hotel',
   settings,
   allHotelSettings,
+  dashboardBanners,
   onSave,
+  onSaveBanners,
   currentUserRole,
   invoices,
   onCurrentUserProfileUpdated,
-  onInvoicesRestored
+  onProfilesChanged,
+  onInvoicesRestored,
+  initialTab
 }) => {
-  const [activeTab, setActiveTab] = useState<'profile' | 'accounts' | 'backup'>('profile');
+  const [activeTab, setActiveTab] = useState<'profile' | 'banners' | 'accounts' | 'backup'>(initialTab || 'profile');
   const [formData, setFormData] = React.useState<HotelSettings>(settings);
+  const [bannerSlidesForm, setBannerSlidesForm] = useState<BannerSlide[]>(
+    dashboardBanners && dashboardBanners.length > 0 ? dashboardBanners : DEFAULT_DASHBOARD_BANNERS
+  );
+  const [previewBannerIdx, setPreviewBannerIdx] = useState(0);
+  const [isSavingBanners, setIsSavingBanners] = useState(false);
+  const [bannerSaveStatus, setBannerSaveStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    missingTable?: boolean;
+  } | null>(null);
   const [isSavingProfile, setIsSavingProfile] = useState(false);
   const [profileSaveStatus, setProfileSaveStatus] = useState<{
     type: 'success' | 'error';
@@ -104,6 +123,19 @@ export const SettingsPage: React.FC<Props> = ({
     setProfileSaveStatus(null);
   }, [category]);
 
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (dashboardBanners && dashboardBanners.length > 0) {
+      setBannerSlidesForm(dashboardBanners);
+      setPreviewBannerIdx((prev) => (prev >= dashboardBanners.length ? 0 : prev));
+    }
+  }, [dashboardBanners]);
+
   const loadInvoiceStats = async () => {
     setIsLoadingStats(true);
     try {
@@ -153,6 +185,7 @@ export const SettingsPage: React.FC<Props> = ({
     });
 
     setProfiles(processedData as UserProfile[]);
+    onProfilesChanged?.(processedData as UserProfile[]);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -256,7 +289,8 @@ export const SettingsPage: React.FC<Props> = ({
     userId: string, 
     status: 'active' | 'inactive', 
     date?: string,
-    graceDays?: number
+    graceDays?: number,
+    paymentStatus?: 'paid' | 'unpaid'
   ) => {
     const profile = profiles.find(p => p.id === userId);
     if (profile) {
@@ -270,13 +304,16 @@ export const SettingsPage: React.FC<Props> = ({
         updates.subscription_end_date = isNaN(dateObj.getTime()) ? date : dateObj.toISOString();
       }
       if (graceDays !== undefined) updates.grace_period_days = graceDays;
+      if (paymentStatus !== undefined) updates.payment_status = paymentStatus;
       
       try {
-        const { error } = await upsertProfile({ ...profile, ...updates });
+        const merged = { ...profile, ...updates };
+        const { error } = await upsertProfile(merged);
         if (error) {
           console.error("Error updating subscription:", error);
           alert("Gagal memperbarui subscription: " + error.message);
         } else {
+          onCurrentUserProfileUpdated?.(merged);
           loadProfiles();
         }
       } catch (err) {
@@ -284,6 +321,18 @@ export const SettingsPage: React.FC<Props> = ({
         alert("Terjadi kesalahan saat memperbarui subscription.");
       }
     }
+  };
+
+  const handleUpdatePaymentStatus = async (userId: string, paymentStatus: 'paid' | 'unpaid') => {
+    const profile = profiles.find(p => p.id === userId);
+    if (!profile) return;
+    await handleUpdateSubscription(
+      userId,
+      profile.subscription_status || 'active',
+      profile.subscription_end_date,
+      profile.grace_period_days,
+      paymentStatus
+    );
   };
 
   const handleExtendMonthly = async (userId: string, monthsToAdd: number = 1) => {
@@ -297,7 +346,110 @@ export const SettingsPage: React.FC<Props> = ({
     const newEnd = new Date(baseDate);
     newEnd.setMonth(newEnd.getMonth() + monthsToAdd);
 
-    await handleUpdateSubscription(userId, 'active', newEnd.toISOString(), profile.grace_period_days ?? 3);
+    await handleUpdateSubscription(userId, 'active', newEnd.toISOString(), profile.grace_period_days ?? 3, 'paid');
+  };
+
+  const handleUpdateBannerField = (index: number, field: keyof BannerSlide, value: string) => {
+    setBannerSlidesForm((prev) =>
+      prev.map((slide, idx) => (idx === index ? { ...slide, [field]: value } : slide))
+    );
+    setBannerSaveStatus(null);
+  };
+
+  const handleAddBannerSlide = () => {
+    const nextIdx = bannerSlidesForm.length % BANNER_GRADIENT_PRESETS.length;
+    const newSlide: BannerSlide = {
+      id: `slide_${Date.now()}`,
+      title: `Info Promo & Layanan #${bannerSlidesForm.length + 1}`,
+      subtitle: 'Tambahkan keterangan menarik untuk tampil di Banner Slider dashboard.',
+      gradient: BANNER_GRADIENT_PRESETS[nextIdx].value,
+      icon: BANNER_ICON_PRESETS[bannerSlidesForm.length % BANNER_ICON_PRESETS.length]
+    };
+    setBannerSlidesForm((prev) => {
+      const next = [...prev, newSlide];
+      setPreviewBannerIdx(next.length - 1);
+      return next;
+    });
+    setBannerSaveStatus(null);
+  };
+
+  const handleRemoveBannerSlide = (index: number) => {
+    if (bannerSlidesForm.length <= 1) {
+      alert('Minimal harus ada 1 slide pada Banner Slider.');
+      return;
+    }
+    setBannerSlidesForm((prev) => {
+      const next = prev.filter((_, idx) => idx !== index);
+      setPreviewBannerIdx((curr) => Math.min(curr, Math.max(0, next.length - 1)));
+      return next;
+    });
+    setBannerSaveStatus(null);
+  };
+
+  const handleMoveBannerSlide = (index: number, direction: -1 | 1) => {
+    const target = index + direction;
+    if (target < 0 || target >= bannerSlidesForm.length) return;
+    setBannerSlidesForm((prev) => {
+      const next = [...prev];
+      const temp = next[index];
+      next[index] = next[target];
+      next[target] = temp;
+      return next;
+    });
+    setPreviewBannerIdx(target);
+    setBannerSaveStatus(null);
+  };
+
+  const handleResetBannersToDefault = () => {
+    setBannerSlidesForm(DEFAULT_DASHBOARD_BANNERS.map((s) => ({ ...s })));
+    setPreviewBannerIdx(0);
+    setBannerSaveStatus(null);
+  };
+
+  const handleSaveBannersSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const validSlides = bannerSlidesForm
+      .map((slide) => ({
+        ...slide,
+        title: slide.title.trim(),
+        subtitle: slide.subtitle.trim(),
+        icon: slide.icon.trim() || '🏨'
+      }))
+      .filter((slide) => slide.title.length > 0 || slide.subtitle.length > 0);
+
+    if (validSlides.length === 0) {
+      setBannerSaveStatus({
+        type: 'error',
+        text: 'Minimal 1 slide harus memiliki judul atau deskripsi sebelum disimpan.'
+      });
+      return;
+    }
+
+    setIsSavingBanners(true);
+    setBannerSaveStatus(null);
+    try {
+      const res = await onSaveBanners?.(validSlides);
+      if (res && !res.success) {
+        setBannerSaveStatus({
+          type: 'error',
+          text: res.error || 'Gagal menyimpan Banner Slider ke Supabase. Disimpan sementara di browser lokal.',
+          missingTable: res.missingTable
+        });
+      } else {
+        setBannerSlidesForm(validSlides);
+        setBannerSaveStatus({
+          type: 'success',
+          text: `Berhasil menyimpan ${validSlides.length} slide Banner Slider ke Supabase!`
+        });
+      }
+    } catch (err: any) {
+      setBannerSaveStatus({
+        type: 'error',
+        text: err?.message || 'Terjadi kesalahan saat menyimpan Banner Slider ke Supabase.'
+      });
+    } finally {
+      setIsSavingBanners(false);
+    }
   };
 
   const handleDeleteAccount = async (profile: UserProfile) => {
@@ -1076,25 +1228,35 @@ export const SettingsPage: React.FC<Props> = ({
   return (
     <div className="max-w-6xl mx-auto animate-in fade-in slide-in-from-bottom-4 duration-500 pb-12">
       <div className="bg-white rounded-3xl shadow-xl border border-slate-200 overflow-hidden mb-8">
-        <div className="flex border-b border-slate-100">
+        <div className="flex flex-wrap border-b border-slate-100">
           <button 
+            type="button"
             onClick={() => setActiveTab('profile')}
-            className={`flex-1 py-5 text-sm font-bold uppercase tracking-wider transition-all ${activeTab === 'profile' ? 'bg-white text-indigo-600 border-b-2 border-indigo-600' : 'bg-slate-50 text-slate-400 hover:text-slate-600'}`}
+            className={`flex-1 min-w-[140px] py-4 sm:py-5 px-3 text-xs sm:text-sm font-bold uppercase tracking-wider transition-all ${activeTab === 'profile' ? 'bg-white text-indigo-600 border-b-2 border-indigo-600' : 'bg-slate-50 text-slate-400 hover:text-slate-600'}`}
           >
-            Profil Hotel
+            Profil {category === 'villa' ? 'Villa' : 'Hotel'}
+          </button>
+          <button 
+            type="button"
+            onClick={() => setActiveTab('banners')}
+            className={`flex-1 min-w-[140px] py-4 sm:py-5 px-3 text-xs sm:text-sm font-bold uppercase tracking-wider transition-all ${activeTab === 'banners' ? 'bg-white text-violet-600 border-b-2 border-violet-600' : 'bg-slate-50 text-slate-400 hover:text-slate-600'}`}
+          >
+            Banner Slider
           </button>
           {canManageAccounts && (
             <button 
+              type="button"
               onClick={() => setActiveTab('accounts')}
-              className={`flex-1 py-5 text-sm font-bold uppercase tracking-wider transition-all ${activeTab === 'accounts' ? 'bg-white text-indigo-600 border-b-2 border-indigo-600' : 'bg-slate-50 text-slate-400 hover:text-slate-600'}`}
+              className={`flex-1 min-w-[140px] py-4 sm:py-5 px-3 text-xs sm:text-sm font-bold uppercase tracking-wider transition-all ${activeTab === 'accounts' ? 'bg-white text-indigo-600 border-b-2 border-indigo-600' : 'bg-slate-50 text-slate-400 hover:text-slate-600'}`}
             >
               Manajemen Akun
             </button>
           )}
           {canManageAccounts && (
             <button 
+              type="button"
               onClick={() => setActiveTab('backup')}
-              className={`flex-1 py-5 text-sm font-bold uppercase tracking-wider transition-all ${activeTab === 'backup' ? 'bg-white text-emerald-600 border-b-2 border-emerald-600' : 'bg-slate-50 text-slate-400 hover:text-slate-600'}`}
+              className={`flex-1 min-w-[160px] py-4 sm:py-5 px-3 text-xs sm:text-sm font-bold uppercase tracking-wider transition-all ${activeTab === 'backup' ? 'bg-white text-emerald-600 border-b-2 border-emerald-600' : 'bg-slate-50 text-slate-400 hover:text-slate-600'}`}
             >
               Backup Data (Excel & PDF) 📊
             </button>
@@ -1365,6 +1527,281 @@ export const SettingsPage: React.FC<Props> = ({
               </button>
             </div>
           </form>
+        ) : activeTab === 'banners' ? (
+          <form onSubmit={handleSaveBannersSubmit} className="p-6 sm:p-8 space-y-6 animate-fade-in">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-bold text-slate-800">Pengaturan Banner Slider Dashboard</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Ubah tulisan sambutan, deskripsi, ikon, dan warna tema pada Banner Slider yang tampil di halaman Dashboard.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleResetBannersToDefault}
+                  className="px-3 py-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs font-bold transition-all"
+                >
+                  Reset Default
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAddBannerSlide}
+                  className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold shadow-md transition-all active:scale-95"
+                >
+                  + Tambah Slide
+                </button>
+              </div>
+            </div>
+
+            {/* Live Preview */}
+            {bannerSlidesForm.length > 0 && (
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">
+                  Pratinjau Langsung Banner Slider (Slide {Math.min(previewBannerIdx, bannerSlidesForm.length - 1) + 1} dari {bannerSlidesForm.length})
+                </p>
+                <div className="rounded-3xl overflow-hidden relative shadow-lg shadow-indigo-100 h-36 sm:h-44">
+                  {bannerSlidesForm.map((slide, idx) => {
+                    const activeIdx = Math.min(previewBannerIdx, bannerSlidesForm.length - 1);
+                    return (
+                      <div
+                        key={slide.id}
+                        className={`absolute inset-0 transition-opacity duration-500 ${
+                          idx === activeIdx ? 'opacity-100 z-10' : 'opacity-0 z-0 pointer-events-none'
+                        } ${slide.gradient || 'bg-gradient-to-r from-indigo-600 to-violet-600'}`}
+                      >
+                        <div className="relative z-20 h-full flex items-center px-6 sm:px-10">
+                          <div className="w-12 h-12 sm:w-16 sm:h-16 bg-white/20 backdrop-blur-sm rounded-2xl flex items-center justify-center text-2xl sm:text-3xl mr-4 sm:mr-6 shrink-0 border border-white/20">
+                            {slide.icon || '🏨'}
+                          </div>
+                          <div className="text-white max-w-2xl min-w-0">
+                            <h4 className="text-base sm:text-xl font-black mb-1 tracking-tight truncate">
+                              {slide.title || 'Judul Banner'}
+                            </h4>
+                            <p className="text-xs sm:text-sm font-medium text-white/90 leading-relaxed line-clamp-2">
+                              {slide.subtitle || 'Subjudul atau keterangan banner'}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div className="absolute bottom-3 left-0 right-0 z-30 flex justify-center gap-2">
+                    {bannerSlidesForm.map((s, idx) => {
+                      const activeIdx = Math.min(previewBannerIdx, bannerSlidesForm.length - 1);
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => setPreviewBannerIdx(idx)}
+                          className={`h-2 rounded-full transition-all duration-300 ${
+                            idx === activeIdx ? 'bg-white w-7' : 'bg-white/40 hover:bg-white/60 w-2'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Slide Cards */}
+            <div className="space-y-4">
+              {bannerSlidesForm.map((slide, index) => (
+                <div
+                  key={slide.id}
+                  onClick={() => setPreviewBannerIdx(index)}
+                  className={`rounded-2xl border p-5 transition-all space-y-4 ${
+                    previewBannerIdx === index
+                      ? 'border-violet-300 bg-violet-50/20 shadow-sm'
+                      : 'border-slate-200 bg-slate-50/50 hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/70">
+                    <div className="flex items-center gap-2">
+                      <span className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[10px] font-black uppercase tracking-wider">
+                        Slide #{index + 1}
+                      </span>
+                      <span className="text-xs font-bold text-slate-600 truncate max-w-[260px]">
+                        {slide.title || '(Tanpa Judul)'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={index === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleMoveBannerSlide(index, -1);
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-600 text-[11px] font-bold hover:bg-slate-100 disabled:opacity-40"
+                        title="Geser ke atas"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        disabled={index === bannerSlidesForm.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleMoveBannerSlide(index, 1);
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-600 text-[11px] font-bold hover:bg-slate-100 disabled:opacity-40"
+                        title="Geser ke bawah"
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRemoveBannerSlide(index);
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-600 text-[11px] font-bold hover:bg-rose-100"
+                      >
+                        Hapus
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                    <div className="md:col-span-9 space-y-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-600 mb-1">
+                          Judul Utama Banner
+                        </label>
+                        <input
+                          type="text"
+                          value={slide.title}
+                          onChange={(e) => handleUpdateBannerField(index, 'title', e.target.value)}
+                          placeholder="Contoh: Selamat Datang di Hotel Invoice by VELL"
+                          className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl bg-white text-sm font-bold text-slate-800 focus:ring-2 focus:ring-violet-500 outline-none"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-600 mb-1">
+                          Subjudul / Deskripsi
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={slide.subtitle}
+                          onChange={(e) => handleUpdateBannerField(index, 'subtitle', e.target.value)}
+                          placeholder="Deskripsi singkat di bawah judul banner..."
+                          className="w-full px-3.5 py-2 border border-slate-200 rounded-xl bg-white text-sm text-slate-700 focus:ring-2 focus:ring-violet-500 outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="md:col-span-3 space-y-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-600 mb-1">
+                          Ikon Banner
+                        </label>
+                        <input
+                          type="text"
+                          value={slide.icon}
+                          onChange={(e) => handleUpdateBannerField(index, 'icon', e.target.value)}
+                          className="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white text-center text-xl focus:ring-2 focus:ring-violet-500 outline-none"
+                          maxLength={6}
+                        />
+                        <div className="flex flex-wrap gap-1 mt-1.5">
+                          {BANNER_ICON_PRESETS.map((em) => (
+                            <button
+                              key={em}
+                              type="button"
+                              onClick={() => handleUpdateBannerField(index, 'icon', em)}
+                              className={`w-7 h-7 rounded-lg text-sm border transition-all ${
+                                slide.icon === em
+                                  ? 'border-violet-500 bg-violet-100'
+                                  : 'border-slate-200 bg-white hover:bg-slate-100'
+                              }`}
+                            >
+                              {em}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-2">
+                      Tema Warna Latar
+                    </label>
+                    <div className="flex flex-wrap gap-2">
+                      {BANNER_GRADIENT_PRESETS.map((preset) => {
+                        const selected = slide.gradient === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            onClick={() => handleUpdateBannerField(index, 'gradient', preset.value)}
+                            className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all ${
+                              selected
+                                ? 'border-slate-900 bg-white text-slate-900 shadow-sm ring-2 ring-violet-500/30'
+                                : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                            }`}
+                          >
+                            <span className={`w-4 h-4 rounded-full bg-gradient-to-r ${preset.dotClass}`}></span>
+                            <span>{preset.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {bannerSaveStatus && (
+              <div
+                className={`px-4 py-3 rounded-xl text-xs font-semibold border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                  bannerSaveStatus.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                <span>{bannerSaveStatus.text}</span>
+                {bannerSaveStatus.missingTable && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
+                        setBannerSaveStatus((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                text: 'SQL tabel berhasil disalin! Jalankan di Supabase SQL Editor lalu klik Simpan kembali.'
+                              }
+                            : prev
+                        );
+                      } catch {
+                        // ignore clipboard errors
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] shrink-0"
+                  >
+                    Salin SQL Tabel
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="pt-6 border-t border-slate-100 flex justify-end">
+              <button
+                type="submit"
+                disabled={isSavingBanners}
+                className="bg-violet-600 disabled:bg-violet-400 text-white px-8 py-3 rounded-xl font-bold hover:bg-violet-700 transition-all shadow-lg active:scale-95 flex items-center gap-2"
+              >
+                {isSavingBanners && (
+                  <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                )}
+                {isSavingBanners ? 'Menyimpan Banner ke Supabase...' : 'Simpan Banner Slider ke Supabase'}
+              </button>
+            </div>
+          </form>
         ) : activeTab === 'accounts' ? (
           <div className="p-8 space-y-8 animate-fade-in">
             <section>
@@ -1459,6 +1896,7 @@ export const SettingsPage: React.FC<Props> = ({
                         {canManageSubscriptions && (
                           <>
                             <th className="px-4 py-3 font-bold text-slate-400 text-[10px] uppercase">Status</th>
+                            <th className="px-4 py-3 font-bold text-slate-400 text-[10px] uppercase">Pembayaran</th>
                             <th className="px-4 py-3 font-bold text-slate-400 text-[10px] uppercase">Tgl Jatuh Tempo</th>
                             <th className="px-4 py-3 font-bold text-slate-400 text-[10px] uppercase">Toleransi (Hari)</th>
                             <th className="px-4 py-3 font-bold text-slate-400 text-[10px] uppercase">Aksi Langganan</th>
@@ -1631,6 +2069,27 @@ export const SettingsPage: React.FC<Props> = ({
                                       <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></div>
                                       <span className="text-[10px] font-black text-emerald-700">LIFETIME</span>
                                     </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-4">
+                                  {!isMasterAdmin ? (
+                                    <select
+                                      value={profile.payment_status || 'paid'}
+                                      onChange={(e) => handleUpdatePaymentStatus(profile.id, e.target.value as 'paid' | 'unpaid')}
+                                      className={`text-[10px] font-extrabold border rounded px-2 py-1 outline-none w-28 uppercase transition-colors ${
+                                        (profile.payment_status || 'paid') === 'unpaid'
+                                          ? 'border-rose-300 bg-rose-50 text-rose-700'
+                                          : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                      }`}
+                                      title="Atur status pembayaran langganan (Lunas / Belum Lunas)"
+                                    >
+                                      <option value="paid">Lunas</option>
+                                      <option value="unpaid">Belum Lunas</option>
+                                    </select>
+                                  ) : (
+                                    <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                                      LUNAS
+                                    </span>
                                   )}
                                 </td>
                                 <td className="px-4 py-4">

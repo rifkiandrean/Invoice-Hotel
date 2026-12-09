@@ -9,10 +9,19 @@ export interface UserProfile {
   photoURL?: string;
   updated_at?: string;
   subscription_status?: 'active' | 'inactive';
+  payment_status?: 'paid' | 'unpaid';
   subscription_end_date?: string;
   grace_period_days?: number; // Toleransi waktu jatuh tempo (misal: 3 hari, 7 hari)
   billing_cycle?: 'monthly' | 'yearly' | 'custom';
   session_duration_hours?: number; // Durasi sesi login dinamis per akun (dalam jam, default 24 jam)
+}
+
+export interface BannerSlide {
+  id: string;
+  title: string;
+  subtitle: string;
+  gradient: string;
+  icon: string;
 }
 
 export interface HotelSettings {

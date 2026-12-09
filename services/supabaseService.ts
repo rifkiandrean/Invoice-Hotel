@@ -8,7 +8,7 @@ import {
   onAuthStateChanged,
   User
 } from 'firebase/auth';
-import { Invoice, HotelSettings, UserProfile, UserRole } from '../types';
+import { Invoice, HotelSettings, UserProfile, UserRole, BannerSlide } from '../types';
 import { HOTEL_INFO } from '../constants';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -52,6 +52,7 @@ const CACHE_KEYS = {
   profiles: 'hotelflow_supabase_cache_profiles_v1',
   profilePrefix: 'hotelflow_supabase_cache_profile_v1_',
   settingsPrefix: 'hotelflow_supabase_cache_settings_v1_',
+  banners: 'hotelflow_supabase_cache_banners_v1',
   userMeta: 'hotelflow_supabase_cache_user_meta_v1'
 };
 
@@ -65,6 +66,7 @@ const LEGACY_CACHE_KEYS = {
 const READ_TTL_MS = 60 * 1000;
 const NETWORK_COOLDOWN_MS = 60 * 1000;
 const USER_META_SETTINGS_ID = 'user_profiles_meta';
+const DASHBOARD_BANNERS_SETTINGS_ID = 'dashboard_banners';
 
 export const SUPABASE_SETUP_SQL = `CREATE TABLE IF NOT EXISTS public.akun (
   id TEXT PRIMARY KEY,
@@ -73,6 +75,7 @@ export const SUPABASE_SETUP_SQL = `CREATE TABLE IF NOT EXISTS public.akun (
   "fullName" TEXT,
   "photoURL" TEXT,
   subscription_status TEXT DEFAULT 'active',
+  payment_status TEXT DEFAULT 'paid',
   subscription_end_date TEXT,
   grace_period_days INTEGER DEFAULT 3,
   billing_cycle TEXT,
@@ -111,6 +114,7 @@ CREATE POLICY "Allow app access invoices" ON public.invoices FOR ALL USING (true
 
 let memoryInvoices: { data: Invoice[]; fetchedAt: number } | null = null;
 let memoryProfiles: { data: UserProfile[]; fetchedAt: number } | null = null;
+let memoryBanners: { data: BannerSlide[]; fetchedAt: number } | null = null;
 const memorySettings = new Map<string, { data: HotelSettings; fetchedAt: number }>();
 const memoryUserProfiles = new Map<string, { data: UserProfile; fetchedAt: number }>();
 
@@ -152,6 +156,7 @@ export const resetSupabaseCooldown = () => {
   networkNoticeSent = false;
   memoryInvoices = null;
   memoryProfiles = null;
+  memoryBanners = null;
   memorySettings.clear();
   memoryUserProfiles.clear();
 };
@@ -298,6 +303,7 @@ const saveUserMetaEntry = async (profile: UserProfile): Promise<void> => {
         fullName: profile.fullName,
         photoURL: profile.photoURL,
         subscription_status: profile.subscription_status,
+        payment_status: profile.payment_status,
         subscription_end_date: profile.subscription_end_date,
         grace_period_days: profile.grace_period_days,
         billing_cycle: profile.billing_cycle,
@@ -354,6 +360,7 @@ const mergeProfileWithMeta = (row: any, metaMap: UserMetaMap): UserProfile => {
     role: (row.role || meta.role || 'receptionist') as UserRole,
     session_duration_hours: row.session_duration_hours ?? meta.session_duration_hours ?? 24,
     subscription_status: row.subscription_status || meta.subscription_status || 'active',
+    payment_status: row.payment_status || meta.payment_status || 'paid',
     subscription_end_date: row.subscription_end_date || meta.subscription_end_date,
     grace_period_days: row.grace_period_days ?? meta.grace_period_days,
     billing_cycle: row.billing_cycle || meta.billing_cycle,
@@ -409,6 +416,7 @@ export const signUpNewUser = async (email: string, _pass: string, role: UserRole
 export const signOut = async () => {
   memoryInvoices = null;
   memoryProfiles = null;
+  memoryBanners = null;
   memorySettings.clear();
   memoryUserProfiles.clear();
   return await firebaseSignOut(auth);
@@ -1037,6 +1045,126 @@ export const saveSettingsToSupabase = async (
 ): Promise<boolean> => {
   const res = await saveSettingsToSupabaseWithStatus(category, hotelSettings);
   return res.success;
+};
+
+// --- Dashboard Banner Slider Functions (Tabel `settings` id = 'dashboard_banners') ---
+const normalizeBannerSlides = (raw: unknown): BannerSlide[] | null => {
+  const candidate = Array.isArray(raw) ? raw : (raw as any)?.slides;
+  if (!Array.isArray(candidate) || candidate.length === 0) return null;
+  const cleaned = candidate
+    .filter((item) => item && typeof item === 'object')
+    .map((item: any, idx: number) => ({
+      id: String(item.id || idx + 1),
+      title: String(item.title || '').trim(),
+      subtitle: String(item.subtitle || '').trim(),
+      gradient: String(item.gradient || 'bg-gradient-to-r from-indigo-600 to-violet-600'),
+      icon: String(item.icon || '🏨').trim() || '🏨'
+    }))
+    .filter((item) => item.title.length > 0 || item.subtitle.length > 0);
+  return cleaned.length > 0 ? cleaned : null;
+};
+
+export const fetchDashboardBannersFromSupabase = async (
+  forceRefresh = false
+): Promise<BannerSlide[] | null> => {
+  if (!forceRefresh && memoryBanners && Date.now() - memoryBanners.fetchedAt < READ_TTL_MS) {
+    return memoryBanners.data;
+  }
+
+  const localCached =
+    memoryBanners?.data ||
+    normalizeBannerSlides(readLocalCache<unknown>(CACHE_KEYS.banners));
+
+  if (!forceRefresh && isWithinNetworkCooldown()) {
+    return localCached;
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('settings')
+      .select('data')
+      .eq('id', DASHBOARD_BANNERS_SETTINGS_ID)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    markSupabaseSuccess();
+    const parsed = normalizeBannerSlides(data?.data);
+    if (parsed) {
+      memoryBanners = { data: parsed, fetchedAt: Date.now() };
+      writeLocalCache(CACHE_KEYS.banners, parsed);
+      return parsed;
+    }
+
+    return localCached;
+  } catch (err) {
+    handleSupabaseFailure('Fetch Dashboard Banners (Supabase) Error', err);
+    return localCached;
+  }
+};
+
+export const saveDashboardBannersToSupabaseWithStatus = async (
+  slides: BannerSlide[]
+): Promise<SaveSettingsResult> => {
+  const nowIso = new Date().toISOString();
+  const normalized = normalizeBannerSlides(slides) || [];
+
+  memoryBanners = { data: normalized, fetchedAt: Date.now() };
+  writeLocalCache(CACHE_KEYS.banners, normalized);
+
+  const payload = {
+    slides: normalized,
+    updated_at: nowIso
+  };
+
+  try {
+    let { error } = await supabase
+      .from('settings')
+      .upsert(
+        {
+          id: DASHBOARD_BANNERS_SETTINGS_ID,
+          data: payload,
+          updated_at: nowIso
+        },
+        { onConflict: 'id' }
+      )
+      .select('id')
+      .maybeSingle();
+
+    if (
+      error &&
+      (String(error.message || '').includes("Could not find the 'updated_at' column") ||
+        String(error.message || '').includes('column "updated_at"'))
+    ) {
+      const retry = await supabase
+        .from('settings')
+        .upsert(
+          {
+            id: DASHBOARD_BANNERS_SETTINGS_ID,
+            data: payload
+          },
+          { onConflict: 'id' }
+        )
+        .select('id')
+        .maybeSingle();
+      error = retry.error;
+    }
+
+    if (error) throw error;
+
+    markSupabaseSuccess();
+    memoryBanners = { data: normalized, fetchedAt: Date.now() };
+    writeLocalCache(CACHE_KEYS.banners, normalized);
+    return { success: true, savedLocally: true };
+  } catch (err) {
+    handleSupabaseFailure('Save Dashboard Banners (Supabase) Error', err);
+    return {
+      success: false,
+      savedLocally: true,
+      missingTable: isMissingSchemaError(err),
+      error: formatSettingsSaveError(err)
+    };
+  }
 };
 
 // --- Invoices Functions (Tabel `invoices` Supabase + Fallback Lokal) ---

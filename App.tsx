@@ -1,16 +1,25 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Invoice, ViewMode, InvoiceItem, Payment, HotelSettings, UserProfile } from './types';
+import { Invoice, ViewMode, InvoiceItem, Payment, HotelSettings, UserProfile, BannerSlide } from './types';
 import { InvoicePreview } from './components/InvoicePreview';
 import { SettingsPage } from './components/SettingsPage';
 import { Auth } from './components/Auth';
 import { SubscriptionBlock } from './components/SubscriptionBlock';
+import { SubscriptionBillingModal, InvoiceStatsSummary } from './components/SubscriptionBillingModal';
 import { MobileDashboardList } from './components/mobile/MobileDashboardList';
 import { DesktopDashboardTable } from './components/desktop/DesktopDashboardTable';
 import { MobileInvoiceForm } from './components/mobile/MobileInvoiceForm';
 import { DesktopInvoiceForm } from './components/desktop/DesktopInvoiceForm';
 import { HotelStatisticsPage } from './components/HotelStatisticsPage';
-import { ROOM_TYPES, VILLA_ROOM_TYPES, GUEST_TYPES, HOTEL_INFO, VILLA_INFO, TAX_RATE } from './constants';
+import {
+  ROOM_TYPES,
+  VILLA_ROOM_TYPES,
+  GUEST_TYPES,
+  HOTEL_INFO,
+  VILLA_INFO,
+  TAX_RATE,
+  DEFAULT_DASHBOARD_BANNERS
+} from './constants';
 import { 
   fetchInvoicesFromSupabase, 
   upsertInvoiceToSupabase, 
@@ -18,6 +27,8 @@ import {
   saveSettingsToSupabaseWithStatus,
   SaveSettingsResult,
   fetchSettingsFromSupabase,
+  fetchDashboardBannersFromSupabase,
+  saveDashboardBannersToSupabaseWithStatus,
   onAuthStateChange,
   signOut,
   getCurrentUserProfileWithStatus,
@@ -38,32 +49,15 @@ const INITIAL_STAY = { roomNumber: '', roomType: '', guestType: GUEST_TYPES[0], 
 const SUPER_ADMIN_EMAILS = ['rifkiandrean@gmail.com'];
 const MASTER_ADMIN = 'rifkiandrean@gmail.com';
 
-const DASHBOARD_BANNERS = [
-  {
-    id: 1,
-    title: "Selamat Datang di Hotel Invoice by VELL",
-    subtitle: "Sistem manajemen operasional hotel & villa yang efisien, modern, dan terintegrasi AI.",
-    gradient: "bg-gradient-to-r from-indigo-600 to-violet-600",
-    pattern: "opacity-20",
-    icon: "🏨"
-  },
-  {
-    id: 2,
-    title: "Kelola Tamu Lebih Mudah",
-    subtitle: "Catat transaksi, cetak invoice, dan pantau status pembayaran dalam satu dashboard.",
-    gradient: "bg-gradient-to-r from-emerald-500 to-teal-600",
-    pattern: "opacity-20",
-    icon: "✨"
-  },
-  {
-    id: 3,
-    title: "Fitur AI Personal Assistant",
-    subtitle: "Gunakan AI untuk membuat catatan personal yang hangat bagi setiap tamu Anda.",
-    gradient: "bg-gradient-to-r from-rose-500 to-orange-500",
-    pattern: "opacity-20",
-    icon: "🤖"
+const isProfilePaymentUnpaid = (p: UserProfile): boolean => {
+  if (!p || p.email?.toLowerCase() === MASTER_ADMIN || p.role === 'super-admin') return false;
+  if (p.payment_status === 'unpaid') return true;
+  if (p.subscription_status !== 'active') return true;
+  if (p.subscription_end_date) {
+    return new Date() > new Date(p.subscription_end_date);
   }
-];
+  return false;
+};
 
 const App: React.FC = () => {
   const [session, setSession] = useState<any>(null);
@@ -75,6 +69,10 @@ const App: React.FC = () => {
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'success' | 'error'>('idle');
   const [dbNotice, setDbNotice] = useState<string | null>(null);
   const [isGeneratingNote, setIsGeneratingNote] = useState(false);
+  const [dashboardBanners, setDashboardBanners] = useState<BannerSlide[]>(DEFAULT_DASHBOARD_BANNERS);
+  const [unpaidAccounts, setUnpaidAccounts] = useState<UserProfile[]>([]);
+  const [billingNoticeProfile, setBillingNoticeProfile] = useState<UserProfile | null>(null);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'profile' | 'banners' | 'accounts' | 'backup' | undefined>(undefined);
   
   const [showPinModal, setShowPinModal] = useState(false);
   const [pinValue, setPinValue] = useState('');
@@ -145,11 +143,12 @@ const App: React.FC = () => {
 
   // Banner Auto Slide Effect
   useEffect(() => {
+    const slideCount = Math.max(1, dashboardBanners.length);
     const timer = setInterval(() => {
-      setCurrentBannerIndex((prev) => (prev + 1) % DASHBOARD_BANNERS.length);
+      setCurrentBannerIndex((prev) => (prev + 1) % slideCount);
     }, 5000);
     return () => clearInterval(timer);
-  }, []);
+  }, [dashboardBanners.length]);
 
   // Pantau error koneksi/akses database Supabase bila terjadi kendala
   useEffect(() => {
@@ -238,6 +237,7 @@ const App: React.FC = () => {
             email: newSession.user.email, 
             role: 'super-admin',
             subscription_status: 'active',
+            payment_status: 'paid',
             subscription_end_date: new Date(new Date().setFullYear(new Date().getFullYear() + 10)).toISOString(),
             fullName: newSession.user.displayName || 'Super Admin',
             photoURL: newSession.user.photoURL || undefined,
@@ -249,7 +249,9 @@ const App: React.FC = () => {
             email: newSession.user.email, 
             role: 'receptionist',
             subscription_status: profile?.subscription_status || 'active', 
+            payment_status: profile?.payment_status || 'paid',
             subscription_end_date: profile?.subscription_end_date,
+            grace_period_days: profile?.grace_period_days,
             fullName: profile?.fullName || newSession.user.displayName || 'Hotel Pangandaran',
             photoURL: newSession.user.photoURL || profile?.photoURL || undefined,
             session_duration_hours: resolvedSessionHours
@@ -336,12 +338,47 @@ const App: React.FC = () => {
     }
   }, [session]);
 
+  const loadCloudBanners = useCallback(async (forceRefresh = false) => {
+    if (!session) return;
+    try {
+      const cloudBanners = await fetchDashboardBannersFromSupabase(forceRefresh);
+      if (cloudBanners && cloudBanners.length > 0) {
+        setDashboardBanners(cloudBanners);
+        setCurrentBannerIndex((prev) => (prev >= cloudBanners.length ? 0 : prev));
+      }
+    } catch (error) {
+      console.error('Failed to load dashboard banners:', error);
+    }
+  }, [session]);
+
+  const loadUnpaidAccountsSummary = useCallback(async (forceRefresh = false) => {
+    if (!session || !userProfile) return;
+    const isAdmin =
+      userProfile.role === 'super-admin' ||
+      userProfile.role === 'admin' ||
+      userProfile.email?.toLowerCase() === MASTER_ADMIN;
+    if (!isAdmin) return;
+    try {
+      const allProfiles = await fetchProfiles(forceRefresh);
+      setUnpaidAccounts(allProfiles.filter(isProfilePaymentUnpaid));
+    } catch (error) {
+      console.error('Failed to check unpaid accounts:', error);
+    }
+  }, [session, userProfile]);
+
   useEffect(() => {
     if (session) {
       loadCloudSettings('hotel');
       loadCloudSettings('villa');
+      loadCloudBanners();
     }
-  }, [session, loadCloudSettings]);
+  }, [session, loadCloudSettings, loadCloudBanners]);
+
+  useEffect(() => {
+    if (session && userProfile) {
+      loadUnpaidAccountsSummary();
+    }
+  }, [session, userProfile, loadUnpaidAccountsSummary]);
 
   const syncFromCloud = useCallback(async (forceRefresh = false) => {
     if (!session) return;
@@ -388,6 +425,29 @@ const App: React.FC = () => {
       }
       if (!silent) {
         alert(res.error || 'Gagal menyimpan ke Supabase. Perubahan disimpan sementara di browser lokal.');
+      }
+    }
+    setTimeout(() => setSyncStatus('idle'), 3000);
+    return res;
+  };
+
+  const handleSaveBanners = async (slides: BannerSlide[]): Promise<SaveSettingsResult> => {
+    if (!session) {
+      return { success: false, savedLocally: false, error: 'Sesi login tidak ditemukan. Silakan login kembali.' };
+    }
+
+    setSyncStatus('syncing');
+    setDashboardBanners(slides);
+    setCurrentBannerIndex(0);
+
+    const res = await saveDashboardBannersToSupabaseWithStatus(slides);
+    if (res.success) {
+      setDbNotice(null);
+      setSyncStatus('success');
+    } else {
+      setSyncStatus('error');
+      if (res.error) {
+        setDbNotice(res.error);
       }
     }
     setTimeout(() => setSyncStatus('idle'), 3000);
@@ -602,7 +662,8 @@ const App: React.FC = () => {
     return matchesCategory && matchesSearch && matchesStatus && matchesStartDate && matchesEndDate;
   });
 
-  const handleSettingsClick = () => {
+  const handleSettingsClick = (tab?: 'profile' | 'banners' | 'accounts' | 'backup') => {
+    setSettingsInitialTab(tab);
     setPinValue('');
     setPinError(false);
     setShowPinModal(true);
@@ -653,6 +714,18 @@ const App: React.FC = () => {
   }
   // ----------------------------------------------------------------------
 
+  const isCurrentUserPaymentUnpaid =
+    !!userProfile &&
+    !isSuperAdmin &&
+    (userProfile.payment_status === 'unpaid' || userProfile.subscription_status !== 'active');
+
+  const dashboardInvoiceStats: InvoiceStatsSummary = {
+    totalInvoices: invoices.length,
+    totalItems: invoices.reduce((sum, inv) => sum + (inv.items?.length || 0), 0),
+    hotelInvoices: invoices.filter((inv) => (inv.category || 'hotel') === 'hotel').length,
+    villaInvoices: invoices.filter((inv) => inv.category === 'villa').length
+  };
+
   const invoiceCalculations = currentInvoice ? {
     subtotal: calculateSubtotal(currentInvoice),
     total: calculateTotal(currentInvoice),
@@ -701,6 +774,19 @@ const App: React.FC = () => {
           </div>
           
           <div className="flex items-center gap-2 lg:gap-3 shrink-0">
+            {isCurrentUserPaymentUnpaid && userProfile && (
+              <button
+                type="button"
+                onClick={() => setBillingNoticeProfile(userProfile)}
+                className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[10px] sm:text-xs font-extrabold flex items-center gap-1.5 animate-pulse transition-all"
+                title="Klik untuk melihat tagihan subscription yang belum lunas"
+              >
+                <span className="w-2 h-2 rounded-full bg-rose-600 shrink-0"></span>
+                <span className="hidden sm:inline">Tagihan Belum Lunas</span>
+                <span className="sm:hidden">Belum Lunas</span>
+              </button>
+            )}
+
             {syncStatus !== 'idle' && (
               <div className={`px-3 py-1 rounded-lg text-[10px] font-bold uppercase tracking-widest flex items-center gap-2 ${
                 syncStatus === 'syncing' ? 'bg-slate-100 text-slate-500' :
@@ -845,7 +931,7 @@ const App: React.FC = () => {
                     </p>
                   </div>
 
-                  {/* Status Langganan & Jatuh Tempo */}
+                  {/* Status Langganan, Pembayaran & Jatuh Tempo */}
                   <div className="mt-2.5 px-3 py-2 bg-slate-50/70 rounded-xl border border-slate-100 text-[10px] space-y-1">
                     <div className="flex justify-between items-center text-slate-500">
                       <span>Status Langganan</span>
@@ -854,6 +940,14 @@ const App: React.FC = () => {
                         userProfile?.subscription_status === 'trial' ? 'text-indigo-600' : 'text-amber-600'
                       }`}>
                         {userProfile?.subscription_status || 'Aktif'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between items-center text-slate-500">
+                      <span>Status Pembayaran</span>
+                      <span className={`font-extrabold uppercase ${
+                        isCurrentUserPaymentUnpaid ? 'text-rose-600' : 'text-emerald-600'
+                      }`}>
+                        {isCurrentUserPaymentUnpaid ? 'Belum Lunas' : 'Lunas'}
                       </span>
                     </div>
                     <div className="flex justify-between items-center text-slate-500">
@@ -866,6 +960,18 @@ const App: React.FC = () => {
                           : 'Belum diatur'}
                       </span>
                     </div>
+                    {isCurrentUserPaymentUnpaid && userProfile && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowProfileMenu(false);
+                          setBillingNoticeProfile(userProfile);
+                        }}
+                        className="mt-1.5 w-full py-1.5 px-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold text-[10px] transition-all"
+                      >
+                        Lihat &amp; Unduh Tagihan Subscription
+                      </button>
+                    )}
                   </div>
 
                   {/* Tombol Logout di Dalam Menu Profil */}
@@ -1089,6 +1195,8 @@ const App: React.FC = () => {
                   setDbNotice(null);
                   loadCloudSettings('hotel', true);
                   loadCloudSettings('villa', true);
+                  loadCloudBanners(true);
+                  loadUnpaidAccountsSummary(true);
                   syncFromCloud(true);
                 }}
                 className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px]"
@@ -1109,99 +1217,198 @@ const App: React.FC = () => {
           <div className="flex-1 overflow-y-auto p-4 lg:p-6 max-w-[1600px] w-full mx-auto animate-fade-in flex flex-col h-full">
             <div className="flex-1">
               
-              {/* Grace Period / Expiration Notice */}
+              {/* Notifikasi Pembayaran Subscription Belum Lunas / Masa Toleransi / Jatuh Tempo */}
               {(() => {
-                if (!userProfile || isSuperAdmin || !userProfile.subscription_end_date) return null;
-                const now = new Date();
-                const endDate = new Date(userProfile.subscription_end_date);
-                const graceDays = userProfile.grace_period_days ?? 3;
-                const finalDeadline = new Date(endDate);
-                finalDeadline.setDate(finalDeadline.getDate() + graceDays);
+                if (!userProfile) return null;
 
-                const isPastEnd = now > endDate;
-                const isWithinGrace = isPastEnd && now <= finalDeadline;
-                const daysUntilEnd = Math.ceil((endDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-                const daysLeftInGrace = Math.ceil((finalDeadline.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+                // 1. Notifikasi khusus akun aktif yang status pembayarannya BELUM LUNAS atau dalam masa toleransi
+                if (!isSuperAdmin) {
+                  const now = new Date();
+                  const endDate = userProfile.subscription_end_date ? new Date(userProfile.subscription_end_date) : null;
+                  const graceDays = userProfile.grace_period_days ?? 3;
+                  const finalDeadline = endDate ? new Date(endDate) : null;
+                  if (finalDeadline) finalDeadline.setDate(finalDeadline.getDate() + graceDays);
 
-                if (isWithinGrace) {
-                  return (
-                    <div className="mb-6 bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm animate-pulse">
-                      <div className="flex items-center gap-3">
-                        <span className="text-2xl">⚠️</span>
-                        <div>
-                          <p className="text-xs font-black text-amber-900 uppercase tracking-wider">
-                            Masa Jatuh Tempo Langganan Telah Tiba (Masa Toleransi Aktif)
-                          </p>
-                          <p className="text-xs text-amber-700 mt-0.5">
-                            Langganan berakhir pada <strong>{endDate.toLocaleDateString('id-ID')}</strong>. Anda memiliki waktu toleransi <strong>{daysLeftInGrace} hari lagi</strong> (hingga {finalDeadline.toLocaleDateString('id-ID')}) sebelum sistem dikunci.
-                          </p>
+                  const isPastEnd = endDate ? now > endDate : false;
+                  const isWithinGrace = !!(endDate && finalDeadline && isPastEnd && now <= finalDeadline);
+                  const daysUntilEnd = endDate ? Math.ceil((endDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)) : null;
+                  const daysLeftInGrace = finalDeadline ? Math.ceil((finalDeadline.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)) : 0;
+                  const isMarkedUnpaid = userProfile.payment_status === 'unpaid' || userProfile.subscription_status !== 'active';
+
+                  if (isMarkedUnpaid || isWithinGrace) {
+                    const waText = encodeURIComponent(
+                      `Halo Admin VELL STUDIO, saya ingin konfirmasi pembayaran subscription HotelFlow (${activeSettings.name}) untuk akun ${userProfile.email}.`
+                    );
+                    return (
+                      <div className="mb-6 bg-gradient-to-r from-rose-50 via-amber-50 to-rose-50 border-2 border-rose-300 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-sm">
+                        <div className="flex items-start gap-3.5">
+                          <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-sm text-lg">
+                            💳
+                          </div>
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="text-xs sm:text-sm font-black text-rose-900 uppercase tracking-wide">
+                                Notifikasi Pembayaran Subscription: Belum Lunas
+                              </p>
+                              <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white text-[9px] font-black uppercase tracking-wider">
+                                BELUM LUNAS
+                              </span>
+                            </div>
+                            <p className="text-xs text-rose-800 mt-1 leading-relaxed">
+                              {isWithinGrace && endDate && finalDeadline ? (
+                                <>
+                                  Masa aktif langganan telah jatuh tempo pada <strong>{endDate.toLocaleDateString('id-ID')}</strong>. Sisa masa toleransi: <strong>{daysLeftInGrace} hari lagi</strong> (hingga {finalDeadline.toLocaleDateString('id-ID')}). Segera lakukan pembayaran <strong>Rp 33.000</strong> (Rp 30.000/bln + Admin Rp 3.000).
+                                </>
+                              ) : (
+                                <>
+                                  Tagihan langganan bulanan untuk akun <strong>{userProfile.email}</strong> berstatus <strong>Belum Lunas</strong> (Rp 30.000/bln + Admin Rp 3.000 = <strong>Rp 33.000</strong>)
+                                  {endDate ? ` — jatuh tempo ${endDate.toLocaleDateString('id-ID')}` : ''}.
+                                </>
+                              )}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setBillingNoticeProfile(userProfile)}
+                            className="bg-white hover:bg-rose-100 text-rose-700 border border-rose-300 font-bold text-xs px-3.5 py-2 rounded-xl transition-all shadow-sm"
+                          >
+                            Lihat Tagihan PDF
+                          </button>
+                          <a
+                            href={`https://wa.me/6282115123431?text=${waText}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs px-4 py-2 rounded-xl text-center transition-all shadow"
+                          >
+                            Konfirmasi Pembayaran
+                          </a>
                         </div>
                       </div>
-                      <a 
-                        href="https://wa.me/6282115123431?text=Halo%20Admin,%20saya%20ingin%20konfirmasi%20pembayaran%20langganan%20bulanan%20HotelFlow."
-                        target="_blank"
-                        rel="noreferrer"
-                        className="bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs px-4 py-2 rounded-xl shrink-0 text-center transition-all shadow"
+                    );
+                  } else if (daysUntilEnd !== null && daysUntilEnd <= 5 && daysUntilEnd > 0 && endDate) {
+                    return (
+                      <div className="mb-6 bg-indigo-50 border border-indigo-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+                        <div className="flex items-center gap-3">
+                          <span className="text-xl">📅</span>
+                          <div>
+                            <p className="text-xs font-bold text-indigo-900">
+                              Pengingat Langganan Bulanan: Jatuh tempo dalam {daysUntilEnd} hari ({endDate.toLocaleDateString('id-ID')})
+                            </p>
+                            <p className="text-[11px] text-indigo-600">
+                              Toleransi pembayaran tersedia {graceDays} hari setelah tanggal jatuh tempo.
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setBillingNoticeProfile(userProfile)}
+                          className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-3.5 py-2 rounded-xl shrink-0 transition-all shadow-sm"
+                        >
+                          Lihat Billing
+                        </button>
+                      </div>
+                    );
+                  }
+                }
+
+                // 2. Ringkasan untuk Super Admin / Admin bila ada akun terdaftar yang status subscribe-nya Belum Lunas
+                if ((isSuperAdmin || userProfile.role === 'admin') && unpaidAccounts.length > 0) {
+                  return (
+                    <div className="mb-6 bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-sm">
+                      <div className="flex items-start gap-3">
+                        <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 text-base shadow-sm">
+                          💳
+                        </div>
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-xs font-black text-amber-900 uppercase tracking-wider">
+                              Notifikasi Pembayaran: {unpaidAccounts.length} Akun Subscribe Belum Lunas
+                            </p>
+                            <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white text-[9px] font-black uppercase">
+                              BELUM LUNAS
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                            {unpaidAccounts.map((acc) => (
+                              <button
+                                key={acc.id}
+                                type="button"
+                                onClick={() => setBillingNoticeProfile(acc)}
+                                className="text-[11px] font-bold bg-white hover:bg-rose-50 text-rose-700 border border-amber-300 px-2.5 py-1 rounded-lg transition-all"
+                                title="Klik untuk lihat & unduh billing tagihan akun ini"
+                              >
+                                {acc.email} • Lihat Billing
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleSettingsClick('accounts')}
+                        className="bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs px-4 py-2 rounded-xl shrink-0 text-center transition-all shadow-sm self-start lg:self-center"
                       >
-                        Perpanjang Sekarang
-                      </a>
-                    </div>
-                  );
-                } else if (daysUntilEnd <= 5 && daysUntilEnd > 0) {
-                  return (
-                    <div className="mb-6 bg-indigo-50 border border-indigo-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
-                      <div className="flex items-center gap-3">
-                        <span className="text-xl">📅</span>
-                        <div>
-                          <p className="text-xs font-bold text-indigo-900">
-                            Pengingat Langganan Bulanan: Jatuh tempo dalam {daysUntilEnd} hari ({endDate.toLocaleDateString('id-ID')})
-                          </p>
-                          <p className="text-[11px] text-indigo-600">
-                            Toleransi pembayaran tersedia {graceDays} hari setelah tanggal jatuh tempo.
-                          </p>
-                        </div>
-                      </div>
+                        Kelola Pembayaran Akun
+                      </button>
                     </div>
                   );
                 }
+
                 return null;
               })()}
               
               {/* Banner Slider */}
-              <div className="mb-8 rounded-3xl overflow-hidden relative shadow-lg shadow-indigo-100 group h-40 lg:h-48 transition-all">
-                {DASHBOARD_BANNERS.map((banner, index) => (
-                  <div 
-                    key={banner.id}
-                    className={`absolute inset-0 transition-opacity duration-700 ease-in-out ${
-                      index === currentBannerIndex ? 'opacity-100 z-10' : 'opacity-0 z-0'
-                    } ${banner.gradient}`}
-                  >
-                    <div className="absolute inset-0 bg-[url('https://www.transparenttextures.com/patterns/cubes.png')] opacity-10 mix-blend-overlay"></div>
-                    <div className="relative z-20 h-full flex items-center px-6 lg:px-10">
-                      <div className="w-12 h-12 lg:w-16 lg:h-16 bg-white/20 backdrop-blur-sm rounded-2xl flex items-center justify-center text-2xl lg:text-3xl mr-4 lg:mr-6 shrink-0 shadow-inner border border-white/20">
-                        {banner.icon}
+              {dashboardBanners.length > 0 && (() => {
+                const safeBannerIndex = currentBannerIndex % dashboardBanners.length;
+                return (
+                  <div className="mb-8 rounded-3xl overflow-hidden relative shadow-lg shadow-indigo-100 group h-40 lg:h-48 transition-all">
+                    {dashboardBanners.map((banner, index) => (
+                      <div 
+                        key={banner.id}
+                        className={`absolute inset-0 transition-opacity duration-700 ease-in-out ${
+                          index === safeBannerIndex ? 'opacity-100 z-10' : 'opacity-0 z-0 pointer-events-none'
+                        } ${banner.gradient}`}
+                      >
+                        <div className="absolute inset-0 bg-[url('https://www.transparenttextures.com/patterns/cubes.png')] opacity-10 mix-blend-overlay"></div>
+                        <div className="relative z-20 h-full flex items-center px-6 lg:px-10 pr-24">
+                          <div className="w-12 h-12 lg:w-16 lg:h-16 bg-white/20 backdrop-blur-sm rounded-2xl flex items-center justify-center text-2xl lg:text-3xl mr-4 lg:mr-6 shrink-0 shadow-inner border border-white/20">
+                            {banner.icon}
+                          </div>
+                          <div className="text-white max-w-2xl">
+                            <h3 className="text-lg lg:text-2xl font-black mb-1 lg:mb-2 tracking-tight">{banner.title}</h3>
+                            <p className="text-xs lg:text-sm font-medium text-white/90 leading-relaxed max-w-xl">{banner.subtitle}</p>
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-white max-w-2xl">
-                        <h3 className="text-lg lg:text-2xl font-black mb-1 lg:mb-2 tracking-tight">{banner.title}</h3>
-                        <p className="text-xs lg:text-sm font-medium text-white/90 leading-relaxed max-w-xl">{banner.subtitle}</p>
-                      </div>
+                    ))}
+
+                    <button
+                      type="button"
+                      onClick={() => handleSettingsClick('banners')}
+                      className="absolute top-3 right-3 z-30 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity bg-black/25 hover:bg-black/40 backdrop-blur-sm text-white text-[10px] font-bold px-3 py-1.5 rounded-xl border border-white/20"
+                      title="Ubah teks & tampilan Banner Slider"
+                    >
+                      Ubah Banner
+                    </button>
+                    
+                    {/* Dots Navigation */}
+                    <div className="absolute bottom-4 left-0 right-0 z-30 flex justify-center gap-2">
+                      {dashboardBanners.map((b, idx) => (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => setCurrentBannerIndex(idx)}
+                          className={`h-2 lg:h-2.5 rounded-full transition-all duration-300 ${
+                            idx === safeBannerIndex ? 'bg-white w-6 lg:w-8' : 'bg-white/40 hover:bg-white/60 w-2 lg:w-2.5'
+                          }`}
+                        />
+                      ))}
                     </div>
                   </div>
-                ))}
-                
-                {/* Dots Navigation */}
-                <div className="absolute bottom-4 left-0 right-0 z-30 flex justify-center gap-2">
-                  {DASHBOARD_BANNERS.map((_, idx) => (
-                    <button
-                      key={idx}
-                      onClick={() => setCurrentBannerIndex(idx)}
-                      className={`w-2 h-2 lg:w-2.5 lg:h-2.5 rounded-full transition-all duration-300 ${
-                        idx === currentBannerIndex ? 'bg-white w-6 lg:w-8' : 'bg-white/40 hover:bg-white/60'
-                      }`}
-                    />
-                  ))}
-                </div>
-              </div>
+                );
+              })()}
 
               <div className="flex justify-between items-end mb-6">
                 <div className="flex items-center gap-3">
@@ -1400,9 +1607,15 @@ const App: React.FC = () => {
               category={activeCategory}
               settings={activeSettings} 
               allHotelSettings={{ hotel: hotelSettings, villa: villaSettings }}
+              dashboardBanners={dashboardBanners}
               onSave={handleSaveSettings} 
+              onSaveBanners={handleSaveBanners}
               currentUserRole={userProfile?.role}
               invoices={invoices}
+              initialTab={settingsInitialTab}
+              onProfilesChanged={(updatedProfiles) => {
+                setUnpaidAccounts(updatedProfiles.filter(isProfilePaymentUnpaid));
+              }}
               onInvoicesRestored={(restoredInvoices) => {
                 setInvoices((prev) => {
                   const merged = new Map<string, Invoice>();
@@ -1420,7 +1633,14 @@ const App: React.FC = () => {
                 ) {
                   setUserProfile(prev =>
                     prev
-                      ? { ...prev, session_duration_hours: updated.session_duration_hours }
+                      ? {
+                          ...prev,
+                          session_duration_hours: updated.session_duration_hours,
+                          subscription_status: updated.subscription_status,
+                          payment_status: updated.payment_status,
+                          subscription_end_date: updated.subscription_end_date,
+                          grace_period_days: updated.grace_period_days
+                        }
                       : prev
                   );
                 }
@@ -1493,6 +1713,14 @@ const App: React.FC = () => {
           </div>
         </div>
       )}
+
+      <SubscriptionBillingModal
+        isOpen={!!billingNoticeProfile}
+        onClose={() => setBillingNoticeProfile(null)}
+        profile={billingNoticeProfile}
+        hotelSettings={hotelSettings}
+        invoiceStats={dashboardInvoiceStats}
+      />
     </div>
   );
 };

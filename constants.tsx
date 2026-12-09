@@ -1,5 +1,6 @@
 
 import React from 'react';
+import { BannerSlide } from './types';
 
 export const HOTEL_INFO = {
   name: 'BLUE ORCHID FAMILY HOTEL',
@@ -103,3 +104,60 @@ export const PAYMENT_METHODS = [
 ];
 
 export const TAX_RATE = 0;
+
+export const BANNER_GRADIENT_PRESETS = [
+  {
+    label: 'Indigo Violet',
+    value: 'bg-gradient-to-r from-indigo-600 to-violet-600',
+    dotClass: 'from-indigo-600 to-violet-600'
+  },
+  {
+    label: 'Emerald Teal',
+    value: 'bg-gradient-to-r from-emerald-500 to-teal-600',
+    dotClass: 'from-emerald-500 to-teal-600'
+  },
+  {
+    label: 'Rose Orange',
+    value: 'bg-gradient-to-r from-rose-500 to-orange-500',
+    dotClass: 'from-rose-500 to-orange-500'
+  },
+  {
+    label: 'Sky Blue',
+    value: 'bg-gradient-to-r from-sky-500 to-blue-600',
+    dotClass: 'from-sky-500 to-blue-600'
+  },
+  {
+    label: 'Amber Gold',
+    value: 'bg-gradient-to-r from-amber-500 to-orange-600',
+    dotClass: 'from-amber-500 to-orange-600'
+  },
+  {
+    label: 'Slate Dark',
+    value: 'bg-gradient-to-r from-slate-800 to-slate-900',
+    dotClass: 'from-slate-800 to-slate-900'
+  }
+];
+
+export const DEFAULT_DASHBOARD_BANNERS: BannerSlide[] = [
+  {
+    id: '1',
+    title: 'Selamat Datang di Hotel Invoice by VELL',
+    subtitle: 'Sistem manajemen operasional hotel & villa yang efisien, modern, dan terintegrasi AI.',
+    gradient: 'bg-gradient-to-r from-indigo-600 to-violet-600',
+    icon: '🏨'
+  },
+  {
+    id: '2',
+    title: 'Kelola Tamu Lebih Mudah',
+    subtitle: 'Catat transaksi, cetak invoice, dan pantau status pembayaran dalam satu dashboard.',
+    gradient: 'bg-gradient-to-r from-emerald-500 to-teal-600',
+    icon: '✨'
+  },
+  {
+    id: '3',
+    title: 'Fitur AI Personal Assistant',
+    subtitle: 'Gunakan AI untuk membuat catatan personal yang hangat bagi setiap tamu Anda.',
+    gradient: 'bg-gradient-to-r from-rose-500 to-orange-500',
+    icon: '🤖'
+  }
+];

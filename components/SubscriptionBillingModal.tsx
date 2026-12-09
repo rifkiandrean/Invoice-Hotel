@@ -280,6 +280,18 @@ export const SubscriptionBillingModal: React.FC<Props> = ({
                     </span>
                   </div>
                   <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Status Pembayaran:</span>
+                    <span className={`font-black uppercase text-right ${
+                      profile.payment_status === 'unpaid' || profile.subscription_status !== 'active'
+                        ? 'text-rose-600'
+                        : 'text-emerald-700'
+                    }`}>
+                      {profile.payment_status === 'unpaid' || profile.subscription_status !== 'active'
+                        ? 'BELUM LUNAS'
+                        : 'LUNAS'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
                     <span className="text-slate-500">Jatuh Tempo:</span>
                     <span className="font-bold text-slate-900 text-right">{dueDateLabel}</span>
                   </div>
