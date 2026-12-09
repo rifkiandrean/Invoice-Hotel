@@ -174,7 +174,11 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
   });
   const [isSavingReservation, setIsSavingReservation] = useState(false);
 
-  const [isRoomManagerOpen, setIsRoomManagerOpen] = useState(false);
+  const [activeSubPage, setActiveSubPage] = useState<'calendar' | 'rooms'>('calendar');
+  const [roomManagerCategoryFilter, setRoomManagerCategoryFilter] = useState<'all' | 'hotel' | 'villa'>('all');
+  const [roomManagerStatusFilter, setRoomManagerStatusFilter] = useState<'all' | 'available' | 'maintenance'>('all');
+  const [roomManagerSearch, setRoomManagerSearch] = useState('');
+  const roomFormContainerRef = React.useRef<HTMLFormElement>(null);
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
   const [roomForm, setRoomForm] = useState<RoomUnit>({
     id: '',
@@ -660,6 +664,407 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
 
   const formatRp = (val: number) => val.toLocaleString('id-ID');
 
+  const managedRoomsFiltered = useMemo(() => {
+    return effectiveRooms.filter((r) => {
+      if (roomManagerCategoryFilter !== 'all' && r.category !== roomManagerCategoryFilter) return false;
+      if (roomManagerStatusFilter !== 'all' && r.status !== roomManagerStatusFilter) return false;
+      if (roomManagerSearch.trim()) {
+        const q = roomManagerSearch.toLowerCase();
+        return (
+          r.roomNumber.toLowerCase().includes(q) ||
+          r.roomType.toLowerCase().includes(q) ||
+          (r.notes || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [effectiveRooms, roomManagerCategoryFilter, roomManagerStatusFilter, roomManagerSearch]);
+
+  if (activeSubPage === 'rooms') {
+    const totalManaged = effectiveRooms.length;
+    const totalAvailable = effectiveRooms.filter((r) => r.status !== 'maintenance').length;
+    const totalMaintenance = effectiveRooms.filter((r) => r.status === 'maintenance').length;
+    const totalHotelUnits = effectiveRooms.filter((r) => r.category === 'hotel').length;
+    const totalVillaUnits = effectiveRooms.filter((r) => r.category === 'villa').length;
+
+    return (
+      <div className="max-w-[1600px] mx-auto space-y-5 pb-12 animate-fade-in">
+        {/* Full-Page Header */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setActiveSubPage('calendar')}
+              className="text-slate-600 font-bold text-xs flex items-center gap-1.5 hover:text-slate-900 bg-white border border-slate-200 px-3.5 py-2.5 rounded-xl shadow-sm transition-all shrink-0"
+            >
+              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
+              </svg>
+              Kembali ke Kalender
+            </button>
+            <div>
+              <h2 className="text-xl lg:text-2xl font-black text-slate-900 tracking-tight">
+                Atur Ketersediaan &amp; Daftar Kamar
+              </h2>
+              <p className="text-xs text-slate-500">
+                Kelola unit kamar, tarif per malam, status Tersedia / Maintenance, dan simpan satu per satu ke Supabase
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSyncAllRoomsOneByOne}
+              disabled={isSavingRoom}
+              className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white text-xs font-bold shadow-sm transition-all flex items-center gap-1.5"
+              title="Simpan seluruh daftar kamar satu per satu ke tabel Supabase"
+            >
+              <span>
+                {bulkRoomSyncProgress
+                  ? `Menyimpan ${bulkRoomSyncProgress.done}/${bulkRoomSyncProgress.total}...`
+                  : `Simpan Satu per Satu (${totalManaged})`}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {syncNotice && (
+          <div
+            className={`px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between gap-2 ${
+              syncNotice.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
+            }`}
+          >
+            <span>{syncNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setSyncNotice(null)}
+              className="text-[11px] font-bold opacity-70 hover:opacity-100"
+            >
+              Tutup
+            </button>
+          </div>
+        )}
+
+        {/* KPI Ringkasan Kamar */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+              Total Kamar Terdaftar
+            </p>
+            <p className="text-2xl font-black text-slate-900 mt-1">{totalManaged}</p>
+            <p className="text-[11px] text-slate-500 mt-1">
+              {totalHotelUnits} Hotel &bull; {totalVillaUnits} Villa
+            </p>
+          </div>
+
+          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+              Status Tersedia
+            </p>
+            <p className="text-2xl font-black text-emerald-600 mt-1">{totalAvailable}</p>
+            <p className="text-[11px] text-slate-500 mt-1">Siap menerima reservasi tamu</p>
+          </div>
+
+          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+              Status Maintenance
+            </p>
+            <p className="text-2xl font-black text-rose-600 mt-1">{totalMaintenance}</p>
+            <p className="text-[11px] text-slate-500 mt-1">Ditutup sementara di kalender</p>
+          </div>
+
+          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+              Mode Penyimpanan
+            </p>
+            <p className="text-sm font-black text-indigo-600 mt-2">Real-Time Per Baris</p>
+            <p className="text-[11px] text-slate-500 mt-1">Setiap kamar tersimpan langsung ke Supabase</p>
+          </div>
+        </div>
+
+        {/* Form Tambah / Edit Kamar */}
+        <form
+          ref={roomFormContainerRef}
+          onSubmit={handleSaveRoomSubmit}
+          className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div>
+              <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide">
+                {editingRoomId ? `Edit Unit Kamar: ${roomForm.roomNumber}` : 'Tambah Unit Kamar Baru'}
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Data kamar disimpan satu per satu langsung ke database Supabase
+              </p>
+            </div>
+            {editingRoomId && (
+              <button
+                type="button"
+                onClick={openAddRoomForm}
+                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+              >
+                + Tambah Baru Saja
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3.5 items-end">
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Kategori</label>
+              <select
+                value={roomForm.category}
+                onChange={(e) => {
+                  const nextCat = e.target.value as 'hotel' | 'villa';
+                  setRoomForm((prev) => ({
+                    ...prev,
+                    category: nextCat,
+                    roomType: nextCat === 'villa' ? VILLA_ROOM_TYPES[0] : ROOM_TYPES[0],
+                  }));
+                }}
+                className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs font-bold bg-white"
+              >
+                <option value="hotel">Hotel &amp; Cottage</option>
+                <option value="villa">Villa</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">No. / Nama Kamar</label>
+              <input
+                type="text"
+                value={roomForm.roomNumber}
+                onChange={(e) => setRoomForm((prev) => ({ ...prev, roomNumber: e.target.value }))}
+                placeholder="Contoh: 104 / Gazebo 3"
+                className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs font-bold bg-white"
+                required
+              />
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Tipe Kamar</label>
+              <select
+                value={roomForm.roomType}
+                onChange={(e) => setRoomForm((prev) => ({ ...prev, roomType: e.target.value }))}
+                className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs font-bold bg-white"
+              >
+                {(roomForm.category === 'villa' ? VILLA_ROOM_TYPES : ROOM_TYPES).map((rt) => (
+                  <option key={rt} value={rt}>
+                    {rt}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Tarif / Malam (Rp)</label>
+              <input
+                type="number"
+                min={0}
+                value={roomForm.defaultRate}
+                onChange={(e) =>
+                  setRoomForm((prev) => ({
+                    ...prev,
+                    defaultRate: Math.max(0, parseInt(e.target.value, 10) || 0),
+                  }))
+                }
+                className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs font-bold bg-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Ketersediaan</label>
+              <select
+                value={roomForm.status}
+                onChange={(e) =>
+                  setRoomForm((prev) => ({
+                    ...prev,
+                    status: e.target.value as RoomAvailabilityStatus,
+                  }))
+                }
+                className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs font-bold bg-white"
+              >
+                <option value="available">Tersedia</option>
+                <option value="maintenance">Maintenance</option>
+              </select>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                disabled={isSavingRoom}
+                className="flex-1 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-300 text-white py-2.5 px-4 rounded-xl text-xs font-bold shadow-md transition-all"
+              >
+                {isSavingRoom ? 'Menyimpan...' : editingRoomId ? 'Simpan Perubahan' : '+ Tambah Kamar'}
+              </button>
+              {editingRoomId && (
+                <button
+                  type="button"
+                  onClick={openAddRoomForm}
+                  className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+                >
+                  Batal
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+              Catatan Unit / Fasilitas (Opsional)
+            </label>
+            <input
+              type="text"
+              value={roomForm.notes || ''}
+              onChange={(e) => setRoomForm((prev) => ({ ...prev, notes: e.target.value }))}
+              placeholder="Contoh: Lantai 1 dekat kolam renang, AC baru, dll."
+              className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-xs bg-white"
+            />
+          </div>
+        </form>
+
+        {/* Daftar & Filter Kamar Full-Page */}
+        <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+          <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50/70">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex bg-slate-200/70 p-1 rounded-xl">
+                {(['all', 'hotel', 'villa'] as const).map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setRoomManagerCategoryFilter(cat)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                      roomManagerCategoryFilter === cat
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {cat === 'all' ? 'Semua Kategori' : cat === 'hotel' ? 'Hotel & Cottage' : 'Villa'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="inline-flex bg-slate-200/70 p-1 rounded-xl">
+                {(['all', 'available', 'maintenance'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setRoomManagerStatusFilter(st)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                      roomManagerStatusFilter === st
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {st === 'all' ? 'Semua Status' : st === 'available' ? 'Tersedia' : 'Maintenance'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={roomManagerSearch}
+                onChange={(e) => setRoomManagerSearch(e.target.value)}
+                placeholder="Cari no. kamar, tipe, atau catatan..."
+                className="w-full sm:w-64 px-3.5 py-2 border border-slate-200 rounded-xl text-xs bg-white outline-none focus:ring-1 focus:ring-indigo-500"
+              />
+              <span className="text-[11px] font-bold text-slate-500 whitespace-nowrap">
+                {managedRoomsFiltered.length} unit
+              </span>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase text-slate-500 font-bold">
+                <tr>
+                  <th className="px-4 py-3">Kategori</th>
+                  <th className="px-4 py-3">No. / Nama Kamar</th>
+                  <th className="px-4 py-3">Tipe Kamar</th>
+                  <th className="px-4 py-3 text-right">Tarif / Malam</th>
+                  <th className="px-4 py-3">Catatan</th>
+                  <th className="px-4 py-3 text-center">Status Ketersediaan</th>
+                  <th className="px-4 py-3 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {managedRoomsFiltered.map((r) => (
+                  <tr key={r.id} className="hover:bg-slate-50/70 transition-colors">
+                    <td className="px-4 py-3 uppercase font-bold text-[10px] text-slate-500">
+                      <span
+                        className={`px-2 py-0.5 rounded-md ${
+                          r.category === 'villa'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-indigo-50 text-indigo-700'
+                        }`}
+                      >
+                        {r.category}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 font-black text-slate-900">{r.roomNumber}</td>
+                    <td className="px-4 py-3 text-slate-700 font-medium">{r.roomType}</td>
+                    <td className="px-4 py-3 text-right font-bold text-slate-800 whitespace-nowrap">
+                      Rp {formatRp(r.defaultRate)}
+                    </td>
+                    <td className="px-4 py-3 text-slate-500 max-w-[240px] truncate">
+                      {r.notes || <span className="text-slate-300 italic">—</span>}
+                    </td>
+                    <td className="px-4 py-3 text-center">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleRoomMaintenance(r)}
+                        className={`px-3 py-1 rounded-full text-[10px] font-black uppercase border transition-all ${
+                          r.status === 'maintenance'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                            : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                        }`}
+                        title="Klik untuk mengubah status Tersedia / Maintenance langsung ke Supabase"
+                      >
+                        {r.status === 'maintenance' ? 'Maintenance' : 'Tersedia'}
+                      </button>
+                    </td>
+                    <td className="px-4 py-3 text-right space-x-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingRoomId(r.id);
+                          setRoomForm({ ...r });
+                          roomFormContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }}
+                        className="text-indigo-600 hover:text-indigo-800 font-bold"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteRoom(r.id, r.roomNumber)}
+                        className="text-rose-600 hover:text-rose-800 font-bold"
+                      >
+                        Hapus
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+
+                {managedRoomsFiltered.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="px-6 py-10 text-center text-slate-400">
+                      Tidak ada unit kamar yang cocok dengan filter pencarian.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="max-w-[1600px] mx-auto space-y-5 pb-12">
       {/* Top Header & Actions */}
@@ -690,12 +1095,12 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
             type="button"
             onClick={() => {
               openAddRoomForm();
-              setIsRoomManagerOpen(true);
+              setActiveSubPage('rooms');
             }}
             className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all"
           >
             <span>🛏️</span>
-            <span>Atur Ketersediaan Kamar ({visibleRooms.length})</span>
+            <span>Atur Ketersediaan Kamar ({effectiveRooms.length})</span>
           </button>
           <button
             type="button"
@@ -1588,211 +1993,6 @@ export const RoomCalendarReservationPage: React.FC<Props> = ({
         </div>
       )}
 
-      {/* MODAL 2: ATUR DAFTAR KAMAR & KETERSEDIAAN */}
-      {isRoomManagerOpen && (
-        <div className="fixed inset-0 z-[105] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in overflow-y-auto">
-          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl overflow-hidden border border-slate-200 max-h-[92vh] flex flex-col">
-            <div className="px-6 py-4 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3 shrink-0">
-              <div>
-                <h3 className="text-base font-black uppercase tracking-wide">
-                  Atur Ketersediaan &amp; Daftar Kamar ({rooms.length} Kamar Terdaftar)
-                </h3>
-                <p className="text-[11px] text-slate-300 mt-0.5">
-                  Setiap kamar disimpan satu per satu ke Supabase (ubah tarif, status Maintenance, atau tambah kamar)
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleSyncAllRoomsOneByOne}
-                  disabled={isSavingRoom}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-800 text-white text-[11px] font-bold transition-all"
-                  title="Simpan semua kamar terdaftar satu per satu ke tabel Supabase"
-                >
-                  {bulkRoomSyncProgress
-                    ? `Menyimpan ${bulkRoomSyncProgress.done}/${bulkRoomSyncProgress.total}...`
-                    : `Simpan Satu per Satu (${effectiveRooms.length})`}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsRoomManagerOpen(false)}
-                  className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white"
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-
-            <div className="p-6 space-y-6 overflow-y-auto flex-1">
-              {/* Form Tambah / Edit Kamar */}
-              <form
-                onSubmit={handleSaveRoomSubmit}
-                className="bg-slate-50 border border-slate-200 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end"
-              >
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Kategori</label>
-                  <select
-                    value={roomForm.category}
-                    onChange={(e) => {
-                      const nextCat = e.target.value as 'hotel' | 'villa';
-                      setRoomForm((prev) => ({
-                        ...prev,
-                        category: nextCat,
-                        roomType: nextCat === 'villa' ? VILLA_ROOM_TYPES[0] : ROOM_TYPES[0],
-                      }));
-                    }}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs font-bold bg-white"
-                  >
-                    <option value="hotel">Hotel</option>
-                    <option value="villa">Villa</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">No. / Nama Kamar</label>
-                  <input
-                    type="text"
-                    value={roomForm.roomNumber}
-                    onChange={(e) => setRoomForm((prev) => ({ ...prev, roomNumber: e.target.value }))}
-                    placeholder="Contoh: 104 / Gazebo 3"
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs font-bold bg-white"
-                    required
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Tipe Kamar</label>
-                  <select
-                    value={roomForm.roomType}
-                    onChange={(e) => setRoomForm((prev) => ({ ...prev, roomType: e.target.value }))}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs font-bold bg-white"
-                  >
-                    {(roomForm.category === 'villa' ? VILLA_ROOM_TYPES : ROOM_TYPES).map((rt) => (
-                      <option key={rt} value={rt}>
-                        {rt}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Tarif / Malam (Rp)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={roomForm.defaultRate}
-                    onChange={(e) =>
-                      setRoomForm((prev) => ({
-                        ...prev,
-                        defaultRate: Math.max(0, parseInt(e.target.value, 10) || 0),
-                      }))
-                    }
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs font-bold bg-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Ketersediaan</label>
-                  <select
-                    value={roomForm.status}
-                    onChange={(e) =>
-                      setRoomForm((prev) => ({
-                        ...prev,
-                        status: e.target.value as RoomAvailabilityStatus,
-                      }))
-                    }
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs font-bold bg-white"
-                  >
-                    <option value="available">Tersedia</option>
-                    <option value="maintenance">Maintenance</option>
-                  </select>
-                </div>
-
-                <div className="flex gap-1.5">
-                  <button
-                    type="submit"
-                    disabled={isSavingRoom}
-                    className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white py-2 px-3 rounded-xl text-xs font-bold shadow"
-                  >
-                    {editingRoomId ? 'Simpan' : '+ Tambah'}
-                  </button>
-                  {editingRoomId && (
-                    <button
-                      type="button"
-                      onClick={openAddRoomForm}
-                      className="px-2.5 py-2 rounded-xl bg-slate-200 text-slate-700 text-xs font-bold"
-                    >
-                      Batal
-                    </button>
-                  )}
-                </div>
-              </form>
-
-              {/* Tabel Daftar Kamar */}
-              <div className="border border-slate-200 rounded-2xl overflow-hidden">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase text-slate-500 font-bold">
-                    <tr>
-                      <th className="px-4 py-3">Kategori</th>
-                      <th className="px-4 py-3">No. Kamar</th>
-                      <th className="px-4 py-3">Tipe</th>
-                      <th className="px-4 py-3 text-right">Tarif/Malam</th>
-                      <th className="px-4 py-3 text-center">Status Ketersediaan</th>
-                      <th className="px-4 py-3 text-right">Aksi</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {rooms.map((r) => (
-                      <tr key={r.id} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-2.5 uppercase font-bold text-[10px] text-slate-500">
-                          {r.category}
-                        </td>
-                        <td className="px-4 py-2.5 font-black text-slate-900">{r.roomNumber}</td>
-                        <td className="px-4 py-2.5 text-slate-700">{r.roomType}</td>
-                        <td className="px-4 py-2.5 text-right font-bold text-slate-800">
-                          Rp {formatRp(r.defaultRate)}
-                        </td>
-                        <td className="px-4 py-2.5 text-center">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleRoomMaintenance(r)}
-                            className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase border transition-all ${
-                              r.status === 'maintenance'
-                                ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
-                                : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                            }`}
-                          >
-                            {r.status === 'maintenance' ? 'Maintenance' : 'Tersedia'}
-                          </button>
-                        </td>
-                        <td className="px-4 py-2.5 text-right space-x-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingRoomId(r.id);
-                              setRoomForm({ ...r });
-                            }}
-                            className="text-indigo-600 hover:text-indigo-800 font-bold"
-                          >
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteRoom(r.id, r.roomNumber)}
-                            className="text-rose-600 hover:text-rose-800 font-bold"
-                          >
-                            Hapus
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };
